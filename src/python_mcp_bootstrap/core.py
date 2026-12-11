@@ -27,7 +27,7 @@ Probe = Callable[[str], Version | None]
 Exec = Callable[[str, list[str], dict[str, str]], int | None]
 
 REQUIRED: Version = (3, 12, 0)
-PIN = "3.15.2"
+PIN = "3.15"
 # uv releases before this cannot resolve the pinned managed-Python build.
 UV_MIN_FOR_PIN: Version = (0, 13, 0)
 VENV_DIR = ".venv"
@@ -62,6 +62,7 @@ class BootstrapSpec:
     pin: str = PIN
     install_args: tuple[str, ...] = ("-e", ".")
     requirements: tuple[str, ...] = ()
+    build_requirements: tuple[str, ...] = ()
     verify_import: str | None = None
     card: str = CARD
     venv_dir: str = VENV_DIR
@@ -100,6 +101,11 @@ class BootstrapSpec:
             raise ValueError(f"verify_import is not a module: {self.verify_import!r}")
         object.__setattr__(self, "install_args", _spec_install_args(self.install_args))
         object.__setattr__(self, "requirements", _spec_requirements(self.requirements))
+        object.__setattr__(
+            self,
+            "build_requirements",
+            _spec_requirements(self.build_requirements, field="build_requirements"),
+        )
         if not self.card.strip():
             raise ValueError("card must not be empty")
         if not self.repair_card.strip():
@@ -135,7 +141,7 @@ def _spec_install_args(values: object) -> tuple[str, ...]:
     return cast("tuple[str, ...]", items)
 
 
-def _spec_requirements(values: object) -> tuple[str, ...]:
+def _spec_requirements(values: object, *, field: str = "requirements") -> tuple[str, ...]:
     """Return hash-pinned requirement-file paths as an immutable tuple.
 
     Each entry is a project-relative path to a ``uv pip install
@@ -144,12 +150,12 @@ def _spec_requirements(values: object) -> tuple[str, ...]:
     """
 
     if isinstance(values, str) or not isinstance(values, (tuple, list)):
-        raise ValueError(f"requirements must be a sequence of paths: {values!r}")
+        raise ValueError(f"{field} must be a sequence of paths: {values!r}")
     items = tuple(values)
     for item in items:
         if not isinstance(item, str) or not item.strip():
-            raise ValueError(f"requirements must be non-empty paths: {values!r}")
-        _require_project_path("requirements", item)
+            raise ValueError(f"{field} must be non-empty paths: {values!r}")
+        _require_project_path(field, item)
     return cast("tuple[str, ...]", items)
 
 
@@ -578,12 +584,18 @@ def provision(
                     "installed": True,
                     "steps": steps,
                 }
-        else:
-            try:
-                _move_aside(venv_path)
-            except OSError as exc:
-                return _failed("venv_locked", spec, detail=str(exc), steps=steps)
-    elif venv_path.exists():
+
+    if spec.build_requirements:
+        missing = [req for req in spec.build_requirements if not (root / req).is_file()]
+        if missing:
+            return _failed(
+                "build_requirements_failed",
+                spec,
+                detail=f"missing build requirements file(s): {', '.join(missing)}",
+                steps=steps,
+            )
+
+    if need_venv and venv_path.exists():
         try:
             _move_aside(venv_path)
         except OSError as exc:
@@ -592,27 +604,38 @@ def provision(
     if need_venv:
         for command, timeout in (
             ([uv, "python", "install", spec.pin], 600),
-            ([uv, "venv", spec.venv_dir, "--python", spec.pin, "--seed"], 300),
+            ([uv, "venv", spec.venv_dir, "--python", spec.pin], 300),
         ):
             result = run(command, root, env, timeout)
             steps.append(_step(command, result))
             if result.get("returncode") != 0:
                 return _failed("provision_failed", spec, steps=steps)
 
-    if spec.requirements:
-        requirements_command = [
+    for req_files, failure_reason in (
+        (spec.build_requirements, "build_requirements_failed"),
+        (spec.requirements, "runtime_requirements_failed"),
+    ):
+        if not req_files:
+            continue
+        req_command = [
             uv,
             "pip",
             "install",
             "--require-hashes",
-            *[part for requirement in spec.requirements for part in ("-r", requirement)],
+            *[part for requirement in req_files for part in ("-r", requirement)],
             "--python",
             str(python),
         ]
-        result = run(requirements_command, root, env, 600)
-        steps.append(_step(requirements_command, result))
+        result = run(req_command, root, env, 600)
+        steps.append(_step(req_command, result))
         if result.get("returncode") != 0:
-            return _failed("runtime_requirements_failed", spec, steps=steps)
+            return _failed(failure_reason, spec, steps=steps)
+
+    extra_install_args: list[str] = []
+    if (spec.requirements or spec.build_requirements) and "--no-deps" not in spec.install_args:
+        extra_install_args.append("--no-deps")
+    if spec.build_requirements and "--no-build-isolation" not in spec.install_args:
+        extra_install_args.append("--no-build-isolation")
 
     install_command = [
         uv,
@@ -620,7 +643,7 @@ def provision(
         "install",
         "--python",
         str(python),
-        *(["--no-deps"] if spec.requirements else []),
+        *extra_install_args,
         *spec.install_args,
     ]
     result = run(install_command, root, env, 600)

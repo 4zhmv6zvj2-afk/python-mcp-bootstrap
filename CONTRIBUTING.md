@@ -2,9 +2,10 @@
 
 ## Setup
 
-The development toolchain follows the 3.15 line (`.python-version`). Build and
-release jobs pin Python 3.15.2; the package floor is 3.12 and product
-provisioning pins 3.15.2. See [docs/version-policy.md](docs/version-policy.md).
+The development toolchain and product provisioning follow the `3.15` minor line
+(`.python-version` and `core.PIN`), while the package floor is `3.12` and build
+and release jobs pin `3.15.2` for reproducible artifacts. See
+[docs/version-policy.md](docs/version-policy.md).
 
 ```bash
 python3 -m venv .venv

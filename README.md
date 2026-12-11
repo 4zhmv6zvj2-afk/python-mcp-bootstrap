@@ -173,12 +173,15 @@ including attached short-option values (`-t/tmp/x`). Venv-redirecting flags
 rejected. Non-path flags such as `--index-url` pass through; credentials in
 reports are masked.
 
-`requirements` is an optional tuple of project-relative, hash-pinned
-requirement files. When set, provisioning first runs
-`uv pip install --require-hashes -r <file>` for each entry, then installs the
-project with `--no-deps`; a failed hash check returns
-`runtime_requirements_failed` before the project install starts. This is the
-upstream form of the feature consumers used to patch into the vendored core.
+`build_requirements` and `requirements` are optional tuples of project-relative,
+hash-pinned requirement files. Provisioning creates an unseeded `.venv`
+(`uv venv` without `--seed`, avoiding unpinned `pip` downloads), validates that
+`build_requirements` files exist, runs `uv pip install --require-hashes -r <file>`
+for `build_requirements` then `requirements`, and finally installs the project
+with `--no-deps` (plus `--no-build-isolation` when `build_requirements` is set,
+without duplicating flags already in `install_args`). Failures return
+`build_requirements_failed` or `runtime_requirements_failed` before the project
+install starts.
 
 The core is one stdlib-only file, `core.py`. It must stay importable on Python
 3.12 because it runs before the app's dependencies are installed; 3.12 is also
@@ -211,9 +214,9 @@ contract and the diagnostic CLI, not the vendor command.
 
 ## Development
 
-Requires Python 3.12+. The committed toolchain line is 3.15
-(`.python-version`); the package floor is 3.12; build and release jobs pin
-3.15.2.
+Requires Python 3.12+. The committed toolchain line and product provisioning
+`PIN` both target the `3.15` line (`.python-version` and `core.PIN`); the
+package floor is 3.12; build and release jobs pin `3.15.2`.
 
 ```bash
 python3 -m venv .venv

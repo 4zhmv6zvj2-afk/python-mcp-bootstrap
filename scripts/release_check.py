@@ -72,8 +72,9 @@ def _core_constants(
 def _pin_line(pin: str) -> str:
     """Return the ``major.minor`` line of the product provisioning pin.
 
-    Committed ``.python-version`` files name that line. The runtime still
-    writes the exact ``PIN`` when it provisions a project.
+    Both committed ``.python-version`` files and runtime provisioning ``PIN``
+    name the ``3.15`` minor line; this helper normalizes any ``X.Y[.Z]`` pin
+    to ``X.Y``.
     """
 
     return ".".join(pin.split(".")[:2])

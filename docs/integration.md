@@ -24,8 +24,8 @@ consumer/
 ```json
 {
   "name": "python-mcp-bootstrap",
-  "version": "0.2.1",
-  "tag": "v0.2.1",
+  "version": "0.3.0",
+  "tag": "v0.3.0",
   "commit": "<full commit>",
   "source": "https://github.com/4zhmv6zvj2-afk/python-mcp-bootstrap",
   "file": "python_mcp_bootstrap.py",
@@ -82,25 +82,32 @@ to `uv pip install` directly and never uses a shell.
 For a source distribution, the adapter imports the vendored file rather than a
 Git dependency. The vendor step keeps the pre-install path auth-free.
 
-`requirements` is the upstream form of the hash-pinned runtime install that
-consumers used to patch into the vendored core. Pass project-relative
-requirement files and the core installs them first, then installs the project
-with `--no-deps`:
+`build_requirements` and `requirements` are the upstream forms of hash-pinned
+build and runtime installs. The bootstrap creates an unseeded `.venv`
+(`uv venv` without `--seed`, avoiding unhashed `pip` downloads from PyPI),
+validates that every `build_requirements` file exists, installs
+`build_requirements` first, installs runtime `requirements` next, and then
+installs the project with `--no-deps` and `--no-build-isolation` (without
+duplicating flags already in `install_args`):
 
 ```python
 SPEC = BootstrapSpec(
     app="example-mcp",
     entrypoint="first_run.py",
     env_var="EXAMPLE_MCP_INTERPRETER",
+    build_requirements=("requirements-build.txt",),
     requirements=("requirements-runtime.txt",),
     verify_import="example_mcp",
     package_main=continue_setup,
 )
 ```
 
-A missing or mismatched requirements file returns
-`runtime_requirements_failed` before the project install starts. Paths are
+A missing or failing build requirements file returns
+`build_requirements_failed`, and a failing runtime requirements install returns
+`runtime_requirements_failed`, both before the project install starts. Paths are
 validated with the same project-local rule as the other bootstrap paths.
+Downstream callers that already place build requirements in `requirements` and
+pass `"--no-build-isolation"` in `install_args` continue to work without changes.
 
 ## Python floor and vendoring
 

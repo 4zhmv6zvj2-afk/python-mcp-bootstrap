@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.3.0 — 2026-12-11
+
+Supply-chain hardening for hash-pinned downstream installs and minor-line
+product provisioning.
+
+### Fixed
+
+- **Security:** Dropped `--seed` from `uv venv` in `provision()`. Because
+  `provision()` already runs `uv pip install --python <venv_python> ...`,
+  seeding `pip` inside the venv was unnecessary and bypassed
+  `--require-hashes` by fetching unpinned, unhashed `pip` from PyPI.
+
+### Added
+
+- `BootstrapSpec.build_requirements`: optional project-relative, hash-pinned
+  PEP 517 build requirement files. When configured, `provision()` validates
+  that all `build_requirements` files exist before modifying `.venv` or running
+  install steps, installs them with `uv pip install --require-hashes -r <file>`
+  before runtime `requirements`, and runs the project install with
+  `--no-build-isolation` and `--no-deps` (deduplicated if already present in
+  `install_args`). Missing or failing build requirement installs return
+  `build_requirements_failed` (exit `5`) before runtime requirements or the
+  project install.
+- Preserved full backwards compatibility for downstream callers that place build
+  requirements inside `requirements` and `"--no-build-isolation"` inside
+  `install_args`.
+
+### Changed
+
+- Switched `core.PIN` from `"3.15.2"` to the `"3.15"` minor line so newly
+  provisioned environments automatically receive `3.15.x` security patches via
+  `uv` without breaking users on older `uv` versions. Build and release CI jobs
+  keep an exact `3.15.2` patch pin for reproducible artifacts.
+
+### Docs
+
+- Updated `docs/contract.md`, `docs/integration.md`, `docs/version-policy.md`,
+  `CONTRIBUTING.md`, and `README.md` for unseeded `uv venv`,
+  `build_requirements`, and the `3.15` provisioning line.
+
 ## 0.2.1 — 2026-11-22
 
 The release check verifies the distributions about to be published, and the
