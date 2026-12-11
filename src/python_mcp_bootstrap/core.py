@@ -487,7 +487,7 @@ def _move_aside(path: Path) -> Path:
 
     backup = path.with_name(path.name + ".previous")
     index = 1
-    while backup.exists():
+    while backup.exists() or backup.is_symlink():
         backup = path.with_name(path.name + f".previous-{index}")
         index += 1
     path.rename(backup)

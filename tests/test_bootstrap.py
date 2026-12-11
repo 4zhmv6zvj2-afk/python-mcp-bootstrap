@@ -979,6 +979,27 @@ def test_move_aside_uses_a_numbered_backup(tmp_path: Path) -> None:
     assert (tmp_path / ".venv.previous-1").is_dir()
 
 
+def test_move_aside_skips_dangling_symlink(tmp_path: Path) -> None:
+    venv = tmp_path / ".venv"
+    venv.mkdir()
+    (venv / "marker").write_text("old", encoding="utf-8")
+    dangling = tmp_path / ".venv.previous"
+    target = tmp_path / "missing-target"
+    try:
+        dangling.symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks are unavailable in this environment")
+
+    backup = core._move_aside(venv)
+
+    assert backup == tmp_path / ".venv.previous-1"
+    assert not venv.exists()
+    assert (backup / "marker").read_text(encoding="utf-8") == "old"
+    assert dangling.is_symlink()
+    assert not dangling.exists()
+    assert dangling.readlink() == target
+
+
 def test_venv_directory_locked_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / ".venv").mkdir()
 
