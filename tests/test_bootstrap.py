@@ -282,11 +282,13 @@ def test_consent_provisions_project_local_python(tmp_path: Path) -> None:
 
     assert code == 0
     joined = runs.commands
-    assert any("python install 3.15.2" in line for line in joined)
-    assert any("venv .venv --python 3.15.2 --seed" in line for line in joined)
+    assert any("python install 3.15" in line for line in joined)
+    venv_call = next(call[0] for call in runs.calls if "venv" in call[0])
+    assert venv_call == ["/fake/uv", "venv", ".venv", "--python", "3.15"]
+    assert "--seed" not in venv_call
     assert any("pip install --python" in line and "-e ." in line for line in joined)
     assert any("example_mcp" in line for line in joined)
-    assert (tmp_path / ".python-version").read_text(encoding="utf-8") == "3.15.2\n"
+    assert (tmp_path / ".python-version").read_text(encoding="utf-8") == "3.15\n"
     assert execs.calls[0][0] == str(venv_python(tmp_path, spec.venv_dir))
 
     install_call = next(call for call in runs.calls if "pip install" in " ".join(call[0]))
@@ -502,7 +504,7 @@ def test_stale_pin_is_updated(tmp_path: Path) -> None:
     )
 
     assert result["ok"] is True
-    assert (tmp_path / ".python-version").read_text(encoding="utf-8") == "3.15.2\n"
+    assert (tmp_path / ".python-version").read_text(encoding="utf-8") == "3.15\n"
 
 
 def test_paths_with_spaces_are_passed_as_arguments(tmp_path: Path) -> None:
@@ -1273,3 +1275,208 @@ def test_requirements_run_on_the_repair_path(tmp_path: Path) -> None:
     assert commands.index(requirements_command) < commands.index(project_command)
     assert not any("python install" in command for command in commands)
     assert not (tmp_path / ".python-version").exists()
+
+
+def test_build_requirements_installed_before_runtime_and_project_with_no_build_isolation(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    spec = _spec(
+        build_requirements=("requirements-build.txt",),
+        requirements=("requirements-runtime.txt",),
+    )
+    runner = RunRecorder()
+
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        spec,
+        exec_fn=ExecRecorder(),
+        run=runner,
+        uv="/fake/uv",
+        current=(3, 11, 13),
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert code == 0
+    commands = runner.commands
+    venv_call = next(call[0] for call in runner.calls if "venv" in call[0])
+    assert "--seed" not in venv_call
+    build_command = next(command for command in commands if "requirements-build.txt" in command)
+    runtime_command = next(command for command in commands if "requirements-runtime.txt" in command)
+    project_command = next(command for command in commands if "-e ." in command)
+    assert "--require-hashes" in build_command
+    assert "--require-hashes" in runtime_command
+    assert "--no-deps" in project_command
+    assert "--no-build-isolation" in project_command
+    assert commands.index(build_command) < commands.index(runtime_command)
+    assert commands.index(runtime_command) < commands.index(project_command)
+
+
+def test_build_requirements_does_not_duplicate_no_build_isolation_or_no_deps(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    spec = _spec(
+        build_requirements=("requirements-build.txt",),
+        install_args=("--no-build-isolation", "--no-deps", "-e", "."),
+    )
+    runner = RunRecorder()
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    project_argv = next(call[0] for call in runner.calls if "-e" in call[0])
+    assert project_argv.count("--no-build-isolation") == 1
+    assert project_argv.count("--no-deps") == 1
+
+
+def test_build_requirements_alone_passes_no_deps_and_no_build_isolation(tmp_path: Path) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    spec = _spec(build_requirements=("requirements-build.txt",))
+    runner = RunRecorder()
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    project_argv = next(call[0] for call in runner.calls if "-e" in call[0])
+    assert "--no-deps" in project_argv
+    assert "--no-build-isolation" in project_argv
+
+
+def test_missing_build_requirements_file_stops_before_any_subprocess(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = _spec(build_requirements=("requirements-build.txt",))
+    runner = RunRecorder()
+
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        spec,
+        exec_fn=ExecRecorder(),
+        run=runner,
+        uv="/fake/uv",
+        current=(3, 11, 13),
+        probe=lambda _exe: None,
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert code == 5
+    assert report["reason"] == "build_requirements_failed"
+    assert "requirements-build.txt" in report["detail"]
+    assert runner.calls == []
+
+
+def test_build_requirements_failure_stops_before_runtime_and_project(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    spec = _spec(
+        build_requirements=("requirements-build.txt",),
+        requirements=("requirements-runtime.txt",),
+    )
+    runner = RunRecorder(failures={"requirements-build.txt"})
+
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        spec,
+        exec_fn=ExecRecorder(),
+        run=runner,
+        uv="/fake/uv",
+        current=(3, 11, 13),
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert code == 5
+    assert report["reason"] == "build_requirements_failed"
+    assert not any("requirements-runtime.txt" in command for command in runner.commands)
+    assert not any("--no-deps" in command for command in runner.commands)
+
+
+def test_backwards_compat_build_requirements_in_requirements_and_install_args(
+    tmp_path: Path,
+) -> None:
+    spec = _spec(
+        requirements=("requirements-build.txt", "requirements-runtime.txt"),
+        install_args=("--no-build-isolation", "-e", "."),
+    )
+    runner = RunRecorder()
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    commands = runner.commands
+    req_command = next(command for command in commands if "--require-hashes" in command)
+    assert "-r requirements-build.txt -r requirements-runtime.txt" in req_command
+    project_argv = next(call[0] for call in runner.calls if "-e" in call[0])
+    assert "--no-deps" in project_argv
+    assert project_argv.count("--no-build-isolation") == 1
+
+
+def test_build_requirements_run_on_the_repair_path(tmp_path: Path) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    spec = _spec(
+        build_requirements=("requirements-build.txt",),
+        requirements=("requirements-runtime.txt",),
+    )
+    _fake_venv(tmp_path, spec)
+    runner = ScriptedRunner([1, 0, 0, 0, 0])
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    commands = runner.commands
+    build_command = next(command for command in commands if "requirements-build.txt" in command)
+    runtime_command = next(command for command in commands if "requirements-runtime.txt" in command)
+    project_command = next(command for command in commands if "-e ." in command)
+    assert "--no-deps" in project_command
+    assert "--no-build-isolation" in project_command
+    assert commands.index(build_command) < commands.index(runtime_command)
+    assert commands.index(runtime_command) < commands.index(project_command)
+    assert not any("python install" in command for command in commands)
+    assert not (tmp_path / ".python-version").exists()
+
+
+def test_ready_venv_skips_build_requirements_check_and_install(tmp_path: Path) -> None:
+    spec = _spec(build_requirements=("requirements-build.txt",))
+    _fake_venv(tmp_path, spec)
+    runner = RunRecorder()
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    assert result["ran_install"] is False
+    assert result["steps"] == []

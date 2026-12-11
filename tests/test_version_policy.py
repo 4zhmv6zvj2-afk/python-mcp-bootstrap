@@ -58,13 +58,14 @@ def test_metadata_floor_is_a_minor_line() -> None:
     assert re.fullmatch(rf">={required[0]}\.\d+", project["requires-python"])
     committed = (ROOT / ".python-version").read_text(encoding="utf-8").strip()
     assert committed == release_check._pin_line(pin)
-    assert pin.startswith(committed + ".")
+    assert pin == committed or pin.startswith(committed + ".")
 
 
 def test_committed_python_version_names_the_line() -> None:
     pin, _required = _policy()
     committed = (ROOT / ".python-version").read_text(encoding="utf-8").strip()
-    assert committed == release_check._pin_line(pin)
+    assert committed == release_check._pin_line(pin) == pin == "3.15"
+    assert re.fullmatch(r"3\.\d+", pin)
 
 
 @requires_workflows
@@ -125,17 +126,26 @@ def test_macos_uses_a_line_and_records_the_patch() -> None:
 @requires_workflows
 def test_build_and_release_jobs_keep_exact_pins() -> None:
     pin, _required = _policy()
+    line = release_check._pin_line(pin)
     ci = _load("ci.yml")
+    exact_pins: set[str] = set()
     for job in ("package", "sdist-suite"):
         setup = _setup_python(ci, job)
-        assert setup["with"]["python-version"] == pin
+        version = str(setup["with"]["python-version"])
+        assert re.fullmatch(rf"{re.escape(line)}\.\d+", version)
         assert "check-latest" not in setup["with"]
+        exact_pins.add(version)
 
     for workflow in ("prepare-release.yml", "publish.yml", "release-gate.yml"):
         document = _load(workflow)
         job = next(iter(document["jobs"]))
         setup = _setup_python(document, job)
-        assert setup["with"]["python-version"] == pin
+        version = str(setup["with"]["python-version"])
+        assert re.fullmatch(rf"{re.escape(line)}\.\d+", version)
+        assert "check-latest" not in setup["with"]
+        exact_pins.add(version)
+
+    assert len(exact_pins) == 1
 
 
 @requires_workflows
@@ -147,12 +157,11 @@ def test_workflow_files_keep_their_python_strings() -> None:
     line = release_check._pin_line(pin)
     checker = Path(release_check.__file__).read_text(encoding="utf-8")
     assert ".github" not in checker
-    quoted = (f'"{floor}"', f'"{line}"', f'"{pin}"')
     for path in sorted(WORKFLOWS.glob("*.yml")):
         text = path.read_text(encoding="utf-8")
         assert "core.py" not in text
         if "python-version:" in text:
-            assert any(snippet in text for snippet in quoted)
+            assert f'"{floor}"' in text or re.search(rf'"{re.escape(line)}(?:\.\d+)?"', text)
 
 
 def test_checker_runs_without_workflow_files(tmp_path: Path) -> None:

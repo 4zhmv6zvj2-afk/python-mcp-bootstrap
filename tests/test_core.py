@@ -84,6 +84,7 @@ def test_spec_defaults_are_the_shared_contract() -> None:
     assert spec.pin == PIN
     assert spec.install_args == ("-e", ".")
     assert spec.requirements == ()
+    assert spec.build_requirements == ()
     assert spec.verify_import is None
     assert spec.card == CARD
     assert spec.repair_card == REPAIR_CARD
@@ -99,7 +100,7 @@ def test_spec_default_card_follows_a_pin_override() -> None:
 
     assert default.card == CARD
     assert "3.16.1" in overridden.card
-    assert "3.15.2" not in overridden.card
+    assert f"Python {PIN} " not in overridden.card
     assert custom.card == "Continue?"
 
 
@@ -154,6 +155,19 @@ def test_spec_requirements_are_copied_and_validated() -> None:
     for bad in ("", "  ", "/etc/passwd", "C:\\tmp\\x", "../x", "..\\x"):
         with pytest.raises(ValueError, match="requirements"):
             BootstrapSpec(app="example-mcp", requirements=(bad,))
+
+
+def test_spec_build_requirements_are_copied_and_validated() -> None:
+    spec = BootstrapSpec(app="example-mcp", build_requirements=["requirements-build.txt"])
+    assert spec.build_requirements == ("requirements-build.txt",)
+    with pytest.raises(FrozenInstanceError):
+        spec.build_requirements = ()  # type: ignore[misc]
+
+    with pytest.raises(ValueError, match="build_requirements"):
+        BootstrapSpec(app="example-mcp", build_requirements="requirements-build.txt")  # type: ignore[arg-type]
+    for bad in ("", "  ", "/etc/passwd", "C:\\tmp\\x", "../x", "..\\x"):
+        with pytest.raises(ValueError, match="build_requirements"):
+            BootstrapSpec(app="example-mcp", build_requirements=(bad,))
 
 
 @pytest.mark.parametrize(
