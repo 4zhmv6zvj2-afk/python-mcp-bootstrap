@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCAL_PATTERNS = ("/Volumes/", "ssd storage", "gho_", "github_pat_")
+LOCAL_PATTERNS = ("/Volumes/", "/Users/", "gho_", "github_pat_")
 
 
 def _core_constants(
@@ -95,6 +95,12 @@ def _ci_lines(required: tuple[int, int, int], pin: str) -> list[str]:
     major, floor_minor, _patch = required
     pin_minor = int(_pin_line(pin).split(".")[1])
     return [f"{major}.{minor}" for minor in range(floor_minor, pin_minor + 1)]
+
+
+def _supported_minor_line(version: str) -> str:
+    """Return the ``major.minor.x`` supported line for ``version``."""
+
+    return ".".join(version.split(".")[:2]) + ".x"
 
 
 def package_version(root: Path = ROOT) -> str:
@@ -481,6 +487,19 @@ def check(
     require(license_path.is_file(), "missing LICENSE")
     if license_path.is_file():
         require("MIT License" in license_path.read_text(encoding="utf-8"), "LICENSE is not MIT")
+
+    security_path = root / "SECURITY.md"
+    require(security_path.is_file(), "missing SECURITY.md")
+    if security_path.is_file() and version:
+        supported_line = _supported_minor_line(version)
+        supported_row = re.compile(
+            rf"^\|\s*{re.escape(supported_line)}\s*\|\s*yes\s*\|\s*$",
+            re.MULTILINE | re.IGNORECASE,
+        )
+        require(
+            bool(supported_row.search(security_path.read_text(encoding="utf-8"))),
+            f"SECURITY.md does not list {supported_line} as supported",
+        )
 
     changelog = root / "CHANGELOG.md"
     require(changelog.is_file(), "missing CHANGELOG.md")
