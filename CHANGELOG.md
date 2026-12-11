@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.1 — 2026-12-11
+
+Security hardening for exec handoff argument handling and diagnostic credential redaction.
+
+### Fixed
+
+- **Security:** Preserved the end-of-options (`--`) boundary across `_exec()`
+  handoffs in `bootstrap()` by passing a one-time internal handoff marker
+  (`_MCP_BOOTSTRAP_HANDED_OFF`) that is popped on re-entry, preventing
+  forwarded post-`--` application arguments from being re-parsed as
+  bootstrap flags (`--python`, `--install-python`) in unconditional
+  wrappers.
+- **Security:** Hardened `_redact()` and `_step()` in `core.py` to mask
+  multi-parameter `Authorization: Digest` headers, quoted/JSON/dict
+  `Authorization` and `Proxy-Authorization` headers, quoted `Bearer`
+  tokens, `Cookie`/`Set-Cookie` headers, additional HTTP auth schemes
+  (`Negotiate`, `NTLM`, `OAuth`, `ApiKey`, `AWS4-HMAC-SHA256`, and custom
+  schemes), CamelCase/plural secret field names, JSON-escaped keys and
+  quoted values with escaped quotes, space-delimited secret flags and
+  `.netrc`-style entries, and multi-word or split command-line secret
+  arguments.
+
+### Added
+
+- Added repository threat model (`THREAT-MODEL.md`) documenting principals,
+  assets, surfaces, invariants, and accepted boundaries.
+
 ## 0.3.0 — 2026-12-11
 
 Supply-chain hardening for hash-pinned downstream installs and minor-line
