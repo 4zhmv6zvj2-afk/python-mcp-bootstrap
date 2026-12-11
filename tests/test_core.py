@@ -440,40 +440,101 @@ def test_redact_masks_url_userinfo(text: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("text", "leaked"),
     [
-        "Authorization: Basic dXNlcjpwYXNzd29yZA==",
-        "Proxy-Authorization: Basic cHJveHk6cGFzcw==",
-        "Authorization: Bearer abcdefghijklmnop",
-        "Authorization: Token tok_1234567890",
-        'Authorization: Digest username="u"',
+        ("Authorization: Basic dXNlcjpwYXNzd29yZA==", ("dXNlcjpwYXNzd29yZA==",)),
+        ("Proxy-Authorization: Basic cHJveHk6cGFzcw==", ("cHJveHk6cGFzcw==",)),
+        ("Authorization: Bearer abcdefghijklmnop", ("abcdefghijklmnop",)),
+        ("Authorization: Token tok_1234567890", ("tok_1234567890",)),
+        (
+            'Authorization: Digest username="alice", realm="pkg", nonce="n1234", response="deadbeef"',
+            ("alice", "n1234", "deadbeef"),
+        ),
+        ('{"Authorization": "Basic dXNlcjpwYXNzd29yZA=="}', ("dXNlcjpwYXNzd29yZA==",)),
+        ("{'Proxy-Authorization': 'Basic cHJveHk6cGFzcw=='}", ("cHJveHk6cGFzcw==",)),
+        ('{"Authorization": "Token tok_1234567890"}', ("tok_1234567890",)),
+        ('{\\"Authorization\\": \\"Basic dXNlcjpwYXNzd29yZA==\\"}', ("dXNlcjpwYXNzd29yZA==",)),
+        ('Authorization: "Basic dXNlcjpwYXNzd29yZA=="', ("dXNlcjpwYXNzd29yZA==",)),
+        ('Authorization: Bearer "abcdefghijklmnop"', ("abcdefghijklmnop",)),
+        ('Bearer "quoted_bearer_1234"', ("quoted_bearer_1234",)),
+        ("Authorization: Negotiate YII_neg_secret", ("YII_neg_secret",)),
+        ("Authorization: NTLM TlRMTVNTUA_secret", ("TlRMTVNTUA_secret",)),
+        ('Authorization: OAuth oauth_token="oauth_secret"', ("oauth_secret",)),
+        ("Authorization: ApiKey my_apikey_secret", ("my_apikey_secret",)),
+        (
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIA12345/us-east-1, Signature=sig_secret",
+            ("AKIA12345", "sig_secret"),
+        ),
+        ("Proxy-Authorization: CustomScheme custom_secret", ("custom_secret",)),
+        ("Cookie: session=sess_secret; csrf=csrf_secret", ("sess_secret", "csrf_secret")),
+        ("Set-Cookie: sid=sid_secret; HttpOnly", ("sid_secret",)),
+        ('{"Cookie": "session=sess_secret"}', ("sess_secret",)),
     ],
 )
-def test_redact_masks_authorization_headers(text: str) -> None:
+def test_redact_masks_authorization_headers(text: str, leaked: tuple[str, ...]) -> None:
     masked = core._redact(text)
     assert "***" in masked
-    for secret in (
-        "dXNlcjpwYXNzd29yZA==",
-        "cHJveHk6cGFzcw==",
-        "abcdefghijklmnop",
-        "tok_1234567890",
-    ):
+    for secret in leaked:
         assert secret not in masked
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("text", "leaked"),
     [
-        "AWS_SECRET_ACCESS_KEY=abc123secret",
-        "MY_API_KEY: abcdef123456",
-        "db_password='hunter2'",
-        "private_key=keymaterial",
+        ("AWS_SECRET_ACCESS_KEY=abc123secret", ("abc123secret",)),
+        ("MY_API_KEY: abcdef123456", ("abcdef123456",)),
+        ("db_password='hunter2'", ("hunter2",)),
+        ("private_key=keymaterial", ("keymaterial",)),
+        ('{"accessToken": "tok_a", "refreshToken": "tok_r"}', ("tok_a", "tok_r")),
+        ('{"idToken": "tok_id", "authToken": "tok_auth"}', ("tok_id", "tok_auth")),
+        ('{"clientSecret": "sec_c", "secretKey": "sec_k"}', ("sec_c", "sec_k")),
+        (
+            "dbPassword=pw_camel myApiKey=key_camel csrftoken=csrf_v",
+            ("pw_camel", "key_camel", "csrf_v"),
+        ),
+        (
+            '{"tokens": ["t1", "t2"], "passwords": ["p1", "p2"], "secrets": ["s1"]}',
+            ("t1", "t2", "p1", "p2", "s1"),
+        ),
+        (
+            '{"body": "{\\"token\\": \\"secret value\\", \\"clientSecret\\": \\"s3cr3t\\"}"}',
+            ("secret value", "s3cr3t"),
+        ),
+        ('password="a\\"b_secret"', ("a\\", "b_secret")),
+        ('{\\"token\\": \\"a\\\\\\"b_secret\\"}', ("b_secret",)),
+        ("--token tok_space_secret --verbose", ("tok_space_secret",)),
+        ('--password "my secret pass" --verbose', ("my secret pass",)),
+        ("machine example.com login alice password netrc_secret", ("netrc_secret",)),
     ],
 )
-def test_redact_masks_credential_shaped_fields(text: str) -> None:
+def test_redact_masks_credential_shaped_fields(text: str, leaked: tuple[str, ...]) -> None:
     masked = core._redact(text)
-    for secret in ("abc123secret", "abcdef123456", "hunter2", "keymaterial"):
+    assert "***" in masked
+    for secret in leaked:
         assert secret not in masked
+
+
+def test_step_redacts_multiword_and_split_command_secrets() -> None:
+    step = core._step(
+        [
+            "uv",
+            "pip",
+            "install",
+            "-Cpassword=my secret value",
+            "--config-settings=clientSecret=top secret",
+            "--token",
+            "split secret token",
+            "--index-url=https://token:urlsecret@example.com/simple",
+        ],
+        {"returncode": 1, "stderr": "failed"},
+    )
+    rendered = " ".join(step["command"])
+    for secret in ("my secret value", "top secret", "split secret token", "urlsecret"):
+        assert secret not in rendered
+    assert "-Cpassword=***" in step["command"]
+    assert "--config-settings=clientSecret=***" in step["command"]
+    assert step["command"][step["command"].index("--token") + 1] == "***"
+    assert "--index-url=https://***@example.com/simple" in step["command"]
 
 
 def test_core_never_uses_a_shell_or_the_curl_tip() -> None:

@@ -1480,3 +1480,98 @@ def test_ready_venv_skips_build_requirements_check_and_install(tmp_path: Path) -
     assert result["ok"] is True
     assert result["ran_install"] is False
     assert result["steps"] == []
+
+
+def test_double_dash_args_are_not_reparsed_after_exec_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post-``--`` arguments must not be re-parsed as bootstrap flags on re-entry."""
+
+    seen: list[list[str]] = []
+    probed: list[str] = []
+
+    def main(args: list[str]) -> int:
+        seen.append(args)
+        return 0
+
+    def record_probe(exe: str) -> tuple[int, int, int]:
+        probed.append(exe)
+        return (3, 15, 2)
+
+    spec = _spec(package_main=main)
+    python = _fake_venv(tmp_path, spec)
+    execs = ExecRecorder()
+
+    code = bootstrap(
+        ["--", "--python=/evil/python", "--install-python"],
+        tmp_path,
+        spec,
+        exec_fn=execs,
+        run=RunRecorder(),
+        current=(3, 11, 13),
+        probe=record_probe,
+    )
+    assert code == 0
+    assert len(execs.calls) == 1
+    _path, argv, env = execs.calls[0]
+    assert argv == [
+        str(python),
+        str(tmp_path / "first_run.py"),
+        "--python=/evil/python",
+        "--install-python",
+    ]
+    assert env[core._HANDOFF_ENV_VAR] == spec.env_var
+
+    # Simulate re-entering bootstrap() in the exec'd child process.
+    monkeypatch.setenv(spec.env_var, env[spec.env_var])
+    monkeypatch.setenv(core._HANDOFF_ENV_VAR, env[core._HANDOFF_ENV_VAR])
+    probed.clear()
+    reentry_execs = ExecRecorder()
+
+    reentry_code = bootstrap(
+        argv[2:],
+        tmp_path,
+        spec,
+        exec_fn=reentry_execs,
+        run=RunRecorder(),
+        current=(3, 15, 2),
+        probe=record_probe,
+    )
+    assert reentry_code == 0
+    assert probed == []
+    assert reentry_execs.calls == []
+    assert seen == [["--python=/evil/python", "--install-python"]]
+    assert core._HANDOFF_ENV_VAR not in os.environ
+
+
+def test_double_dash_args_survive_real_exec_handoff_without_hijack(tmp_path: Path) -> None:
+    """Real subprocess handoff must not interpret post-``--`` flags on re-entry."""
+
+    script, counter = _write_probe(
+        tmp_path,
+        "import json\n"
+        "spec = BootstrapSpec(app='probe', entrypoint='entry.py')\n"
+        "raise SystemExit(\n"
+        "    bootstrap(sys.argv[1:], Path(__file__).resolve().parent, spec, current=(3, 15, 2))\n"
+        ")\n",
+    )
+    root = Path(__file__).resolve().parents[1]
+    clean = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {"MCP_BOOTSTRAP_INTERPRETER", "EXAMPLE_MCP_INTERPRETER", core._HANDOFF_ENV_VAR}
+    }
+    completed = subprocess.run(
+        [sys.executable, str(script), "--", "--python=/nonexistent/hijack", "--install-python"],
+        cwd=str(tmp_path),
+        env={**clean, "PYTHONPATH": str(root / "src")},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    report = json.loads(completed.stdout)
+    assert completed.returncode == 7
+    assert report["reason"] == "missing_continuation"
+    assert int(counter.read_text(encoding="utf-8")) == 2

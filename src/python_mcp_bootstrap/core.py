@@ -360,33 +360,82 @@ def find_uv() -> str | None:
 
 
 _CREDENTIAL_URL = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)\S*@")
+_QUOTED_VALUE = (
+    r'(?:\\"(?:\\\\\\"|\\\\|\\[^"\\]|[^"\\])*\\"'
+    r'|"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])*')"
+)
+_SECRET_VALUE = rf"(?:{_QUOTED_VALUE}|\[[^\]\r\n]*\]|\S+)"
+_SECRET_NAME_STEM = (
+    r"(?:tokens?|api[_-]?keys?|passwords?|passwd|secrets?|private[_-]?keys?|access[_-]?keys?)"
+)
+_AUTH_HEADER_QUOTED = re.compile(
+    rf"(?i)((?:\\?[\"'])?(?<![A-Za-z0-9_-])(?:(?:proxy-)?authorization|(?:set-)?cookie)"
+    rf"(?![A-Za-z0-9_-])(?:\\?[\"'])?\s*[:=]\s*){_QUOTED_VALUE}"
+)
+_AUTH_HEADER_LINE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])((?:proxy-)?authorization\s*:\s*"
+    r"(?:(?:basic|bearer|token|digest|negotiate|ntlm|oauth|apikey|aws4-hmac-sha256)[ \t]+)?)[^\r\n]+"
+)
+_COOKIE_HEADER_LINE = re.compile(r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie\s*:\s*)[^\r\n]+")
+_BEARER_TOKEN = re.compile(rf"(?i)\b(bearer[ \t]+)(?:{_QUOTED_VALUE}|[A-Za-z0-9._~+/=-]{{8,}})")
 _SECRET_FIELD = re.compile(
-    r"(?i)([\"']?\b(?:[A-Za-z0-9]+[_-])*"
-    r"(?:token|api[_-]?key|password|passwd|secret|private[_-]?key|access[_-]?key)"
-    r"(?:[_-][A-Za-z0-9]+)*\b[\"']?)"
-    r"(\s*[=:]\s*)"
-    r"(\"[^\"]*\"|'[^']*'|\S+)"
+    rf"(?i)((?:\\?[\"'])?(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*{_SECRET_NAME_STEM}[A-Za-z0-9_-]*"
+    rf"(?:\\?[\"'])?)(\s*[=:]\s*){_SECRET_VALUE}"
 )
-_AUTH_HEADER = re.compile(
-    r"(?i)\b((?:proxy-)?authorization\s*:\s*(?:basic|bearer|token|digest)\s+)[^\s\"']+"
+_SECRET_FLAG = re.compile(
+    rf"(?i)((?<![A-Za-z0-9_-])--[A-Za-z0-9_-]*{_SECRET_NAME_STEM}[A-Za-z0-9_-]*)([ \t]+)"
+    rf"{_SECRET_VALUE}"
 )
-_BEARER_TOKEN = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_SECRET_SPACE = re.compile(
+    r"(?i)((?<![A-Za-z0-9_-])(?:password|passwd|api[_-]?key|access[_-]?key|private[_-]?key)"
+    rf"(?![A-Za-z0-9_-]))([ \t]+)(?![=:])(?:{_QUOTED_VALUE}|\S+)"
+)
+_SECRET_ARG_ASSIGN = re.compile(
+    rf"(?i)((?<![A-Za-z0-9_-])[A-Za-z0-9_-]*{_SECRET_NAME_STEM}[A-Za-z0-9_-]*)([=:])(.+)$",
+    re.DOTALL,
+)
+_SECRET_FLAG_ONLY = re.compile(rf"(?i)^--[A-Za-z0-9_-]*{_SECRET_NAME_STEM}[A-Za-z0-9_-]*$")
 
 
 def _redact(text: str) -> str:
     """Mask credentials that a tool may echo into diagnostics.
 
     Covers URL userinfo (including passwords containing ``/`` or ``@``),
-    ``key=value`` / ``"key": "value"`` pairs for credential-shaped names
-    (``AWS_SECRET_ACCESS_KEY``, ``MY_API_KEY``, ...), and
-    ``Authorization``/``Proxy-Authorization`` headers (Basic, Bearer, Token,
-    Digest) plus bare bearer tokens.  Over-redacting is preferred to leaking.
+    ``Authorization``/``Proxy-Authorization``/``Cookie``/``Set-Cookie`` headers
+    (HTTP lines, JSON/dict representations, and multi-parameter schemes), bare
+    or quoted bearer tokens, ``key=value`` / ``"key": "value"`` pairs
+    (including CamelCase, plural, and JSON-escaped keys), and space-delimited
+    secret flags or ``.netrc``-style entries.  Over-redacting is preferred to
+    leaking.
     """
 
     text = _CREDENTIAL_URL.sub(r"\1***@", text)
-    text = _AUTH_HEADER.sub(r"\1***", text)
+    text = _AUTH_HEADER_QUOTED.sub(r"\1***", text)
+    text = _AUTH_HEADER_LINE.sub(r"\1***", text)
+    text = _COOKIE_HEADER_LINE.sub(r"\1***", text)
     text = _BEARER_TOKEN.sub(r"\1***", text)
-    return _SECRET_FIELD.sub(r"\1\2***", text)
+    text = _SECRET_FIELD.sub(r"\1\2***", text)
+    text = _SECRET_FLAG.sub(r"\1\2***", text)
+    return _SECRET_SPACE.sub(r"\1\2***", text)
+
+
+def _redact_command(command: list[str]) -> list[str]:
+    """Redact credentials in argv tokens, including multi-word and split flag values."""
+
+    redacted: list[str] = []
+    mask_next = False
+    for part in command:
+        if mask_next:
+            redacted.append("***")
+            mask_next = False
+            continue
+        masked = _redact(part)
+        masked = _SECRET_ARG_ASSIGN.sub(r"\1\2***", masked)
+        redacted.append(masked)
+        if _SECRET_FLAG_ONLY.match(part):
+            mask_next = True
+    return redacted
 
 
 def run_command(command: list[str], cwd: Path, env: dict[str, str], timeout: int) -> dict[str, Any]:
@@ -473,7 +522,7 @@ def _installed(
 
 def _step(command: list[str], result: dict[str, Any]) -> dict[str, Any]:
     return {
-        "command": [_redact(part) for part in command],
+        "command": _redact_command(command),
         "returncode": result.get("returncode"),
         "stderr": _redact(str(result.get("stderr", "")))[-2000:],
     }
@@ -702,6 +751,9 @@ def _default_exec(path: str, argv: list[str], env: dict[str, str]) -> int | None
     os.execve(path, argv, env)
 
 
+_HANDOFF_ENV_VAR = "_MCP_BOOTSTRAP_HANDED_OFF"
+
+
 def _exec(
     exec_fn: Exec,
     python: Path,
@@ -713,6 +765,7 @@ def _exec(
 
     env = dict(os.environ)
     env[spec.env_var] = str(python)
+    env[_HANDOFF_ENV_VAR] = spec.env_var
     argv = [str(python), str(Path(root) / spec.entrypoint), *args]
     try:
         result = exec_fn(str(python), argv, env)
@@ -805,50 +858,56 @@ def bootstrap(
 
     exec_fn = exec_fn or _default_exec
     root = Path(root)
+    handed_off_exec = os.environ.get(_HANDOFF_ENV_VAR) == spec.env_var
+    if handed_off_exec:
+        os.environ.pop(_HANDOFF_ENV_VAR, None)
     cleaned: list[str] = []
     override: str | None = None
     consent = False
-    index = 0
-    while index < len(args):
-        token = args[index]
-        if token == "--":
-            cleaned.extend(args[index + 1 :])
-            break
-        if token == "--python":
-            if index + 1 >= len(args) or args[index + 1].startswith("-"):
-                return _report(
-                    {
-                        "ok": False,
-                        "installed": False,
-                        "app": spec.app,
-                        "reason": "python_flag_missing",
-                    },
-                    2,
-                )
-            override = args[index + 1]
-            index += 2
-            continue
-        if token.startswith("--python="):
-            value = token.split("=", 1)[1]
-            if not value or value.startswith("-"):
-                return _report(
-                    {
-                        "ok": False,
-                        "installed": False,
-                        "app": spec.app,
-                        "reason": "python_flag_missing",
-                    },
-                    2,
-                )
-            override = value
+    if handed_off_exec:
+        cleaned = list(args)
+    else:
+        index = 0
+        while index < len(args):
+            token = args[index]
+            if token == "--":
+                cleaned.extend(args[index + 1 :])
+                break
+            if token == "--python":
+                if index + 1 >= len(args) or args[index + 1].startswith("-"):
+                    return _report(
+                        {
+                            "ok": False,
+                            "installed": False,
+                            "app": spec.app,
+                            "reason": "python_flag_missing",
+                        },
+                        2,
+                    )
+                override = args[index + 1]
+                index += 2
+                continue
+            if token.startswith("--python="):
+                value = token.split("=", 1)[1]
+                if not value or value.startswith("-"):
+                    return _report(
+                        {
+                            "ok": False,
+                            "installed": False,
+                            "app": spec.app,
+                            "reason": "python_flag_missing",
+                        },
+                        2,
+                    )
+                override = value
+                index += 1
+                continue
+            if token == "--install-python":
+                consent = True
+                index += 1
+                continue
+            cleaned.append(token)
             index += 1
-            continue
-        if token == "--install-python":
-            consent = True
-            index += 1
-            continue
-        cleaned.append(token)
-        index += 1
 
     running = (
         current if current is not None else (version_tuple(sys.version.split()[0]) or (0, 0, 0))
