@@ -66,7 +66,10 @@ def test_distribution_metadata_matches_the_package() -> None:
     assert DISTRIBUTION is not None
     metadata = DISTRIBUTION.metadata
     assert metadata["Name"] == "python-mcp-bootstrap"
-    assert DISTRIBUTION.version == python_mcp_bootstrap.__version__
+    assert DISTRIBUTION.version == python_mcp_bootstrap.__version__, (
+        f"Stale editable metadata ({DISTRIBUTION.version} != {python_mcp_bootstrap.__version__}); "
+        "refresh with: python -m pip install --no-build-isolation --no-deps -e ."
+    )
     assert metadata["Requires-Python"] == ">=3.12"
     assert metadata["License-Expression"] == "MIT"
     labels = {entry.split(", ", 1)[0] for entry in metadata.get_all("Project-URL") or []}

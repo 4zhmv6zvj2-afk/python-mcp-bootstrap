@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import subprocess
@@ -20,7 +21,9 @@ def _dest() -> str:
 def _synthetic_source(root: Path, *, version: str = "1.2.3", body: str = "PIN = '3.15'\n") -> Path:
     package = root / "src" / "python_mcp_bootstrap"
     package.mkdir(parents=True)
-    (package / "__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    (package / "__init__.py").write_text(
+        f'__version__ = "{version}"\n', encoding="utf-8", newline="\n"
+    )
     (package / "core.py").write_bytes(body.encode("utf-8"))
     return root
 
@@ -78,7 +81,9 @@ def test_vendor_uses_unknown_commit_outside_git_and_real_commit_inside_git(tmp_p
 
 def test_vendor_requires_a_version_literal_in_source(tmp_path: Path) -> None:
     source = _synthetic_source(tmp_path / "bad-source")
-    (source / "src" / "python_mcp_bootstrap" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "src" / "python_mcp_bootstrap" / "__init__.py").write_text(
+        "", encoding="utf-8", newline="\n"
+    )
 
     with pytest.raises(RuntimeError, match="no __version__"):
         vendor(tmp_path / "consumer", _dest(), source_root=source)
@@ -89,7 +94,9 @@ def test_vendor_check_passes_then_detects_an_edit(tmp_path: Path) -> None:
     assert vendor(tmp_path, _dest(), check=True)["ok"] is True
 
     dest = tmp_path / _dest()
-    dest.write_text(dest.read_text(encoding="utf-8") + "\n# local edit\n", encoding="utf-8")
+    dest.write_text(
+        dest.read_text(encoding="utf-8") + "\n# local edit\n", encoding="utf-8", newline="\n"
+    )
     result = vendor(tmp_path, _dest(), check=True)
 
     assert result["ok"] is False
@@ -101,7 +108,7 @@ def test_vendor_check_detects_manifest_drift(tmp_path: Path) -> None:
     manifest_path = (tmp_path / _dest()).with_name(MANIFEST_NAME)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["version"] = "9.9.9"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
 
     result = vendor(tmp_path, _dest(), check=True)
 
@@ -157,7 +164,7 @@ def test_check_detects_a_missing_manifest(tmp_path: Path) -> None:
 def test_check_detects_an_unreadable_manifest(tmp_path: Path) -> None:
     vendor(tmp_path, _dest())
     manifest_path = (tmp_path / _dest()).with_name(MANIFEST_NAME)
-    manifest_path.write_text("not json", encoding="utf-8")
+    manifest_path.write_text("not json", encoding="utf-8", newline="\n")
 
     checked = vendor(tmp_path, _dest(), check=True)
     assert checked["ok"] is False
@@ -167,7 +174,7 @@ def test_check_detects_an_unreadable_manifest(tmp_path: Path) -> None:
 def test_check_detects_a_non_object_manifest(tmp_path: Path) -> None:
     vendor(tmp_path, _dest())
     manifest_path = (tmp_path / _dest()).with_name(MANIFEST_NAME)
-    manifest_path.write_text("[]", encoding="utf-8")
+    manifest_path.write_text("[]", encoding="utf-8", newline="\n")
 
     checked = vendor(tmp_path, _dest(), check=True)
     assert checked["ok"] is False
@@ -186,7 +193,7 @@ def test_vendor_rejects_the_manifest_as_dest(tmp_path: Path) -> None:
 
 def test_vendor_rejects_a_file_as_target(tmp_path: Path) -> None:
     target = tmp_path / "file"
-    target.write_text("x", encoding="utf-8")
+    target.write_text("x", encoding="utf-8", newline="\n")
     with pytest.raises(NotADirectoryError):
         vendor(target, _dest())
 
@@ -199,7 +206,9 @@ def test_cli_reports_errors_and_check_failures(
 
     vendor(tmp_path, _dest())
     target = tmp_path / _dest()
-    target.write_text(target.read_text(encoding="utf-8") + "\n# edit\n", encoding="utf-8")
+    target.write_text(
+        target.read_text(encoding="utf-8") + "\n# edit\n", encoding="utf-8", newline="\n"
+    )
     assert main(["--target", str(tmp_path), "--dest", _dest(), "--check"]) == 1
     assert "vendor:" in capsys.readouterr().err
 
@@ -209,3 +218,19 @@ def test_cli_prints_success_text(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert "vendored:" in capsys.readouterr().out
     assert main(["--target", str(tmp_path), "--dest", _dest(), "--check"]) == 0
     assert "verified:" in capsys.readouterr().out
+
+
+def test_vendor_tests_avoid_platform_dependent_write_text_newlines() -> None:
+    """Byte-exact vendor fixtures must use write_bytes() or explicit newline=."""
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    offenders: list[int] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "write_text"
+            and not any(kw.arg == "newline" for kw in node.keywords)
+        ):
+            offenders.append(node.lineno)
+    assert offenders == [], f"write_text() without newline= on lines {offenders}"

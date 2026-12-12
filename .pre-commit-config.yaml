@@ -1,5 +1,5 @@
-# Local pre-commit hooks. CI runs the same ruff checks, so this only moves
-# failures earlier. Install once with: pre-commit install
+# Local pre-commit hooks. CI runs the same ruff and mypy checks, so this only
+# moves failures earlier. Install once with: pre-commit install
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.3
@@ -7,3 +7,9 @@ repos:
       - id: ruff-check
         args: [--fix]
       - id: ruff-format
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v2.4.1
+    hooks:
+      - id: mypy
+        pass_filenames: false
+        args: []

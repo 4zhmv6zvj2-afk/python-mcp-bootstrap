@@ -15,13 +15,23 @@ python -m pip install -e '.[dev]'
 
 ## Checks
 
-Run all four before proposing a change:
+Run the canonical local check script before proposing a change (it runs Ruff
+format, Ruff lint, strict mypy, pytest with the 90% coverage floor,
+`scripts/release_check.py --allow-dirty`, and the vendoring smoke check in an
+isolated temporary directory):
 
 ```bash
-python -m pytest --cov --cov-fail-under=90
-python -m ruff format --check
-python -m ruff check
-python -m mypy
+python scripts/check.py
+```
+
+Pass `--fast` for format + lint + mypy only, or `--clean` to require a clean
+working tree in `release_check.py`.
+
+To catch formatting, lint, and typing errors automatically on commit, install
+the hooks configured in `.pre-commit-config.yaml`:
+
+```bash
+pre-commit install
 ```
 
 Build the distribution as a final packaging check:
@@ -30,27 +40,21 @@ Build the distribution as a final packaging check:
 python -m build
 ```
 
-Exercise the vendored consumer path as CI does:
-
-```bash
-python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py
-python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py --check
-```
-
 ## CI status
 
 `main` is protected. The wheel/release gate, the Python 3.12 import job, the
-vendored example run, and the CodeQL analysis jobs (`Analyze (python)`,
+Windows Python 3.12 test cell (`test (windows-latest, 3.12)`), the vendored
+example run, and the CodeQL analysis jobs (`Analyze (python)`,
 `Analyze (actions)`) are required status checks before a pull request merges,
 and force-pushes and branch deletions are blocked.
 
-The 3.12–3.15 matrix runs alongside those required jobs, but it is not a
-required check, so read the run rather than the badge: a queued Windows cell is
-not green. macOS runs on `main`, tags and a weekly schedule, not on pull
-requests. An extracted-sdist suite (job `sdist-suite`) runs on every pull
-request and verifies that the sdist's bundled tests pass, but it is not a
-required branch-protection check; read that run too. A green tag run is the
-strongest evidence for a release.
+The remaining 3.12–3.15 matrix cells run alongside those required jobs, so read
+the run rather than the badge: a queued Windows cell is not green. macOS runs
+on `main`, tags and a weekly schedule, not on pull requests. An
+extracted-sdist suite (job `sdist-suite`) runs on every pull request and
+verifies that the sdist's bundled tests pass, but it is not a required
+branch-protection check; read that run too. A green tag run is the strongest
+evidence for a release.
 
 ## Tests for new functionality
 
