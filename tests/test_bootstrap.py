@@ -989,6 +989,7 @@ def test_move_aside_skips_dangling_symlink(tmp_path: Path) -> None:
         dangling.symlink_to(target)
     except OSError:
         pytest.skip("symlinks are unavailable in this environment")
+    original_link = dangling.readlink()
 
     backup = core._move_aside(venv)
 
@@ -997,7 +998,8 @@ def test_move_aside_skips_dangling_symlink(tmp_path: Path) -> None:
     assert (backup / "marker").read_text(encoding="utf-8") == "old"
     assert dangling.is_symlink()
     assert not dangling.exists()
-    assert dangling.readlink() == target
+    assert dangling.readlink() == original_link
+    assert dangling.readlink().name == target.name
 
 
 def test_venv_directory_locked_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
