@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.3 — 2026-12-12
+
+Internal deepening of the bootstrap engine, release checker, and vendoring tooling, plus canonical local check runner and cross-platform test guardrails.
+
+### Changed
+
+- Deepened `core.py` so `.venv` inspection runs once per bootstrap pass,
+  consolidated local environment interactions behind the internal `_Host` seam,
+  and aligned `cli.py` `--check` floor formatting (`>=3.12` via `floor_text`)
+  (#53).
+- Deepened `scripts/release_check.py` with `VersionPolicy` and `ReleaseStore`
+  seams and `scripts/vendor.py` with a single-read `SourceSnapshot` (#53).
+
+### Added
+
+- Added `GLOSSARY.md` defining the repository's domain language (#53).
+- Added canonical local check runner (`scripts/check.py`), CI failed-job log
+  helper (`scripts/ci_failed_log.sh`), `AGENTS.md`, `CODING_STANDARDS.md`,
+  `mirrors-mypy` pre-commit hook, and Windows fixture regression guards (#54).
+
 ## 0.3.2 — 2026-12-12
 
 Provisioning edge-case fixes, early runtime requirements validation, release-check hardening, and documentation alignment.
