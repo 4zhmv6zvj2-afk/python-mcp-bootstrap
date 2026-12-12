@@ -91,7 +91,7 @@ class FakeHost:
         env: dict[str, str] | None = None,
         executable: str = sys.executable,
         current: core.Version = (3, 11, 13),
-        is_windows: bool = False,
+        is_windows: bool | None = None,
         venv_python_override: Path | None = None,
         uv: str | None = "/fake/uv",
         find_uv_fn: Callable[[], str | None] | None = None,
@@ -103,7 +103,7 @@ class FakeHost:
         self.env: dict[str, str] = dict(env) if env is not None else {}
         self.executable = executable
         self.current_version = current
-        self.is_windows = is_windows
+        self.is_windows = (os.name == "nt") if is_windows is None else is_windows
         self._venv_python_override = venv_python_override
         self._uv = uv
         self._find_uv_fn = find_uv_fn

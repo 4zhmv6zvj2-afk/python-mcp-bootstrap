@@ -21,7 +21,7 @@ def _synthetic_source(root: Path, *, version: str = "1.2.3", body: str = "PIN = 
     package = root / "src" / "python_mcp_bootstrap"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
-    (package / "core.py").write_text(body, encoding="utf-8")
+    (package / "core.py").write_bytes(body.encode("utf-8"))
     return root
 
 
