@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.3.2 — 2026-12-12
+
+Provisioning edge-case fixes, early runtime requirements validation, release-check hardening, and documentation alignment.
+
+### Fixed
+
+- `_move_aside()` now checks `backup.exists() or backup.is_symlink()` so
+  dangling symlinks at `.venv.previous` or `.venv.previous-N` are skipped
+  instead of colliding when moving a mismatched `.venv` aside (#48).
+- `bootstrap()` now gates the `UV_MIN_FOR_PIN` version probe and
+  `uv self update` tip so it only runs when `spec.pin` is at or above default
+  `PIN` (`3.15`) (#50).
+
+### Changed
+
+- `provision()` now validates that all `BootstrapSpec.requirements` files exist
+  inside `root` before moving `.venv` aside or starting any `uv` subprocess,
+  returning `runtime_requirements_failed` (exit `5`) early (#51).
+- `scripts/release_check.py` now enforces that `SECURITY.md` lists the current
+  `<major>.<minor>.x` line as supported (updating `SECURITY.md` to `0.3.x`) and
+  generalizes `LOCAL_PATTERNS` to generic local volume/user-home path prefixes
+  and GitHub OAuth / personal access token prefixes (#49).
+
+### Docs
+
+- Aligned `docs/contract.md` Step 2 (repair-in-place for a floor-meeting
+  `.venv` missing the app), `docs/integration.md` (`--python` precedes
+  `install_args`), and `docs/version-policy.md` (generic consumer-repository
+  wording) (#47).
+
 ## 0.3.1 — 2026-12-11
 
 Security hardening for exec handoff argument handling and diagnostic credential redaction.
