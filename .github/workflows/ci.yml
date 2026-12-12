@@ -73,16 +73,16 @@ jobs:
         run: python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py
       - name: Check the vendored copy
         run: python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py --check
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.9"
-          check-latest: true
-      - name: Record resolved interpreter
-        run: python -VV
+      - name: Install Python 3.9 with uv
+        run: |
+          uv python install 3.9 --no-bin
+          PY39=$(uv python find --no-project --managed-python 3.9)
+          echo "PY39=$PY39" >> "$GITHUB_ENV"
+          "$PY39" -VV
       - name: Report python_too_old without consent on Python 3.9
         working-directory: examples
         run: |
-          python -c '
+          "$PY39" -c '
           import json, subprocess, sys
           res = subprocess.run([sys.executable, "first_run.py"], capture_output=True, text=True, check=False)
           assert res.returncode == 3, (res.returncode, res.stdout, res.stderr)
@@ -94,7 +94,7 @@ jobs:
           '
       - name: Upgrade to 3.15 via --install-python from Python 3.9
         working-directory: examples
-        run: python first_run.py --install-python
+        run: '"$PY39" first_run.py --install-python'
 
   py312-smoke:
     name: Python 3.12 import and exercise
