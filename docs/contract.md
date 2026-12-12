@@ -75,10 +75,12 @@ After explicit consent, `provision()` runs in this order:
 2. If a `.venv` exists, probe it:
    - meets the floor and passes `verify_import` (when configured) — reuse it:
      no download, no new venv, and no pin write;
-   - interpreter too old, or the app/module is missing — move it aside to
+   - meets the floor but is missing the app/module — repair it in place
+     instead of moving it aside (skip step 4 and run steps 5–7 into the
+     existing venv);
+   - interpreter too old or a non-venv `.venv` directory — move it aside to
      `.venv.previous[-N]` (never deleted); a lock or OS error returns
-     `venv_locked` (exit `5`);
-   - a non-venv `.venv` directory is moved aside as well.
+     `venv_locked` (exit `5`).
 3. When `build_requirements` is non-empty, verify every listed file exists
    inside the project before moving `.venv` or starting any subprocess; a missing
    file returns `build_requirements_failed` (exit `5`).
