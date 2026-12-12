@@ -1,13 +1,9 @@
-"""Release invariant tests."""
+"""Release invariant tests exercised through the deepened release-check interface."""
 
 from __future__ import annotations
 
 import hashlib
-import json
-import os
 import subprocess
-import sys
-import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,516 +11,82 @@ import pytest
 from scripts import release_check
 from scripts.release_check import (
     ROOT,
-    _checksum_errors,
-    _release_asset_errors,
-    _tag_problem,
+    CheckResult,
+    GhCliReleaseStore,
+    ReleaseListing,
+    VersionPolicy,
+    artifact_names,
     check,
     package_version,
+    required_asset_names,
+    run_check,
 )
 
 from python_mcp_bootstrap import core as bootstrap_core
 
 
-def _local_tag_is_annotated(tag: str) -> bool:
-    """Return whether ``tag`` exists locally as an annotated tag object.
+class InMemoryReleaseStore:
+    """In-memory ``ReleaseStore`` adapter for testing ``run_check`` without ``gh``."""
 
-    A tag-event checkout can leave a lightweight ref at the release tag, and a
-    shallow clone may not have the tag at all.  Both cases are environment
-    facts, not a regression in the release gate, so the matching-tag test skips
-    instead of failing.  CI restores the annotated ref before this runs.
-    """
+    def __init__(
+        self,
+        *,
+        assets: dict[str, bytes] | None = None,
+        skip_reason: str | None = None,
+        failing_downloads: set[str] | None = None,
+    ) -> None:
+        self._assets = assets
+        self._skip_reason = skip_reason
+        self._failing_downloads = failing_downloads or set()
 
-    result = subprocess.run(
-        ["git", "-C", str(ROOT), "cat-file", "-t", f"refs/tags/{tag}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return result.returncode == 0 and result.stdout.strip() == "tag"
+    def list_assets(self, root: Path, tag: str) -> ReleaseListing:
+        del root, tag
+        if self._assets is None:
+            return ReleaseListing(names=None, skip_reason=self._skip_reason)
+        return ReleaseListing(names=frozenset(self._assets))
 
-
-def test_version_is_dynamic_and_points_at_the_package_init() -> None:
-    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert release_check._version_config_errors(data["project"], data["tool"]) == []
-    assert package_version(ROOT)  # still the source of truth for tags and notes
-
-
-def _version_config(project: dict[str, object], tool: dict[str, object]) -> list[str]:
-    return release_check._version_config_errors(project, tool)
-
-
-@pytest.mark.parametrize(
-    ("project", "tool", "message"),
-    [
-        (
-            {"dynamic": ["version"], "version": "0.1.5"},
-            {"hatch": {"version": {"path": "src/python_mcp_bootstrap/__init__.py"}}},
-            "static version",
-        ),
-        (
-            {},
-            {"hatch": {"version": {"path": "src/python_mcp_bootstrap/__init__.py"}}},
-            "must be dynamic",
-        ),
-        (
-            {"dynamic": ["version"]},
-            {"hatch": {"version": {"path": "src/other/__init__.py"}}},
-            "hatch version path",
-        ),
-        ({"dynamic": ["version"]}, {}, "hatch version path"),
-    ],
-)
-def test_version_configuration_errors(
-    project: dict[str, object], tool: dict[str, object], message: str
-) -> None:
-    errors = _version_config(project, tool)
-    assert any(message in error for error in errors)
+    def fetch_asset(self, root: Path, tag: str, name: str) -> bytes | None:
+        del root, tag
+        if self._assets is None or name in self._failing_downloads:
+            return None
+        return self._assets.get(name)
 
 
-def test_current_tree_is_release_ready() -> None:
-    assert check(ROOT, allow_dirty=True) == []
-
-
-@pytest.mark.skipif(
-    not _local_tag_is_annotated(f"v{package_version(ROOT)}"),
-    reason="release tag is absent or not annotated; CI restores it after checkout",
-)
-def test_matching_release_tag_passes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(release_check, "_release_asset_errors", lambda *_args: [])
-    assert check(ROOT, allow_dirty=True, tag=f"v{package_version(ROOT)}") == []
-
-
-def test_mismatched_release_tag_fails() -> None:
-    failures = check(ROOT, allow_dirty=True, tag="v9.9.9")
-    assert any("tag" in failure for failure in failures)
-
-
-def test_tag_problem_requires_an_annotated_tag(tmp_path: Path) -> None:
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    subprocess.run(
-        ["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"], check=True
-    )
-    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test"], check=True)
-    (tmp_path / "file.txt").write_text("x", encoding="utf-8")
-    subprocess.run(["git", "-C", str(tmp_path), "add", "file.txt"], check=True)
-    subprocess.run(
-        ["git", "-C", str(tmp_path), "-c", "commit.gpgsign=false", "commit", "-qm", "x"],
-        check=True,
-    )
-    subprocess.run(["git", "-C", str(tmp_path), "tag", "light"], check=True)
-    subprocess.run(
-        ["git", "-C", str(tmp_path), "tag", "-a", "annotated", "-m", "annotated"], check=True
-    )
-
-    assert _tag_problem(tmp_path, "light") == "tag 'light' is not annotated"
-    assert _tag_problem(tmp_path, "annotated") is None
-    assert _tag_problem(tmp_path, "missing") is None
-
-
-FAKE_GH = """#!/usr/bin/env python3
-import json
-import os
-import sys
-
-with open(os.environ["FAKE_GH_STATE"], encoding="utf-8") as handle:
-    state = json.load(handle)
-args = sys.argv[1:]
-if len(args) >= 2 and args[0] == "api" and "releases?per_page=100" in args[1]:
-    if state.get("unreadable"):
-        sys.exit(1)
-    print(json.dumps(state["releases"]))
-    sys.exit(0)
-if len(args) >= 2 and args[0] == "api" and "/releases/assets/" in args[1]:
-    asset_id = args[1].rsplit("/", 1)[1]
-    data = state["contents"].get(asset_id)
-    if data is None:
-        sys.exit(1)
-    sys.stdout.buffer.write(data.encode("utf-8"))
-    sys.exit(0)
-sys.exit(2)
-"""
-
-
-def _install_fake_gh(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    *,
-    releases: list[dict[str, object]],
-    contents: dict[str, str],
-    unreadable: bool = False,
-) -> None:
-    if os.name == "nt":
-        implementation = tmp_path / "gh_impl.py"
-        implementation.write_text(FAKE_GH, encoding="utf-8")
-        script = tmp_path / "gh.cmd"
-        script.write_text(
-            f'@echo off\r\n"{sys.executable}" "{implementation}" %*\r\n',
-            encoding="utf-8",
-        )
-    else:
-        script = tmp_path / "gh"
-        script.write_text(FAKE_GH, encoding="utf-8")
-        script.chmod(0o755)
-    state = tmp_path / "gh-state.json"
-    state.write_text(
-        json.dumps({"releases": releases, "contents": contents, "unreadable": unreadable}),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("FAKE_GH_STATE", str(state))
-    # An extracted sdist has no git remote; pin the slug so these tests are
-    # independent of the checkout.
-    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
-    monkeypatch.setattr(release_check.shutil, "which", lambda _name: str(script))
-
-
-def _release_fixture(
+def _release_assets_fixture(
     version: str = "0.1.0",
     *,
-    draft: bool = False,
     tamper: bool = False,
     drop: str | None = None,
-) -> tuple[list[dict[str, object]], dict[str, str]]:
-    wheel = f"python_mcp_bootstrap-{version}-py3-none-any.whl"
-    sdist = f"python_mcp_bootstrap-{version}.tar.gz"
-    payloads = {
-        wheel: "wheel-bytes",
-        sdist: "sdist-bytes",
-        f"{wheel}.sigstore.json": "wheel-signature",
-        f"{sdist}.sigstore.json": "sdist-signature",
-        "SHA256SUMS.sigstore.json": "sums-signature",
-        "provenance.intoto.jsonl": "provenance-bytes",
+    dot_slash_prefix: bool = False,
+) -> dict[str, bytes]:
+    wheel, sdist = artifact_names(version)
+    payloads: dict[str, bytes] = {
+        wheel: b"wheel-bytes",
+        sdist: b"sdist-bytes",
+        f"{wheel}.sigstore.json": b"wheel-signature",
+        f"{sdist}.sigstore.json": b"sdist-signature",
+        "SHA256SUMS.sigstore.json": b"sums-signature",
+        "provenance.intoto.jsonl": b"provenance-bytes",
     }
+    prefix = "./" if dot_slash_prefix else ""
     sums = "\n".join(
-        f"{hashlib.sha256(payloads[name].encode()).hexdigest()}  {name}" for name in (wheel, sdist)
+        f"{hashlib.sha256(payloads[name]).hexdigest()}  {prefix}{name}" for name in (wheel, sdist)
     )
-    payloads["SHA256SUMS"] = sums + "\n"
-    order = [
-        wheel,
-        sdist,
-        "SHA256SUMS",
-        f"{wheel}.sigstore.json",
-        f"{sdist}.sigstore.json",
-        "SHA256SUMS.sigstore.json",
-        "provenance.intoto.jsonl",
-    ]
-    contents: dict[str, str] = {}
-    assets: list[dict[str, object]] = []
-    for index, name in enumerate(order, start=1):
-        if name == drop:
-            continue
-        payload = "tampered" if tamper and name == wheel else payloads[name]
-        contents[str(index)] = payload
-        assets.append({"name": name, "id": index})
-    return [{"tag_name": f"v{version}", "draft": draft, "assets": assets}], contents
-
-
-def test_release_asset_check_skips_without_gh(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(release_check.shutil, "which", lambda _name: None)
-    assert _release_asset_errors(ROOT, "v0.1.0", "0.1.0") == []
-    assert "skipping" in capsys.readouterr().err
-
-
-def test_published_release_verifies_assets(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    releases, contents = _release_fixture()
-    _install_fake_gh(monkeypatch, tmp_path, releases=releases, contents=contents)
-
-    assert _release_asset_errors(ROOT, "v0.1.0", "0.1.0") == []
-    assert "skipping" not in capsys.readouterr().err
-
-
-def test_draft_release_verifies_assets_instead_of_skipping(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    releases, contents = _release_fixture(draft=True)
-    _install_fake_gh(monkeypatch, tmp_path, releases=releases, contents=contents)
-
-    assert _release_asset_errors(ROOT, "v0.1.0", "0.1.0") == []
-    assert "skipping" not in capsys.readouterr().err
-
-
-def test_unreadable_release_skips(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _install_fake_gh(monkeypatch, tmp_path, releases=[], contents={}, unreadable=True)
-    assert _release_asset_errors(ROOT, "v0.1.0", "0.1.0") == []
-    assert "skipping" in capsys.readouterr().err
-
-
-def test_missing_release_skips(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _install_fake_gh(monkeypatch, tmp_path, releases=[], contents={})
-    assert _release_asset_errors(ROOT, "v0.1.0", "0.1.0") == []
-    assert "skipping" in capsys.readouterr().err
-
-
-def _required_asset_names(version: str = "0.1.0") -> list[str]:
-    return list(release_check._required_asset_names(version))
-
-
-@pytest.mark.parametrize("missing", _required_asset_names())
-def test_every_required_asset_is_enforced(
-    missing: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    releases, contents = _release_fixture(drop=missing)
-    _install_fake_gh(monkeypatch, tmp_path, releases=releases, contents=contents)
-
-    errors = _release_asset_errors(ROOT, "v0.1.0", "0.1.0")
-    assert any("missing asset" in error and missing in error for error in errors)
-
-
-def test_missing_asset_is_reported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    wheel = "python_mcp_bootstrap-0.1.0-py3-none-any.whl"
-    releases, contents = _release_fixture(drop=wheel)
-    _install_fake_gh(monkeypatch, tmp_path, releases=releases, contents=contents)
-
-    errors = _release_asset_errors(ROOT, "v0.1.0", "0.1.0")
-    assert any("missing asset" in error and wheel in error for error in errors)
-
-
-def test_checksum_mismatch_is_reported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    releases, contents = _release_fixture(tamper=True)
-    _install_fake_gh(monkeypatch, tmp_path, releases=releases, contents=contents)
-
-    errors = _release_asset_errors(ROOT, "v0.1.0", "0.1.0")
-    assert any("digest mismatch" in error for error in errors)
-
-
-def test_asset_download_failure_is_reported(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    releases, contents = _release_fixture()
-    wheel_id = next(
-        str(asset["id"]) for asset in releases[0]["assets"] if str(asset["name"]).endswith(".whl")
-    )
-    del contents[wheel_id]
-    _install_fake_gh(monkeypatch, tmp_path, releases=releases, contents=contents)
-
-    errors = _release_asset_errors(ROOT, "v0.1.0", "0.1.0")
-    assert any("could not be downloaded" in error for error in errors)
-
-
-def test_repo_slug_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
-    assert release_check._repo_slug(ROOT) == "owner/repo"
-
-
-def test_repo_slug_falls_back_to_the_git_remote(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
-    monkeypatch.setattr(
-        release_check,
-        "_git",
-        lambda *_args: SimpleNamespace(
-            returncode=0, stdout="git@github.com:owner/repo.git\n", stderr=""
-        ),
-    )
-    assert release_check._repo_slug(ROOT) == "owner/repo"
-
-
-@pytest.mark.parametrize(
-    ("url", "expected"),
-    [
-        ("https://github.com/owner/repo", "owner/repo"),
-        ("https://github.com/owner/repo.git", "owner/repo"),
-        ("git@github.com:owner/repo.git", "owner/repo"),
-        ("ssh://git@github.com/owner/repo.git", "owner/repo"),
-        ("https://example.com/owner/repo", None),
-    ],
-)
-def test_slug_from_remote(url: str, expected: str | None) -> None:
-    assert release_check._slug_from_remote(url) == expected
-
-
-def test_changelog_duplicate_heading_is_reported() -> None:
-    text = "# Changelog\n\n## 0.1.0 — 2026-11-04\n\nfirst\n\n## 0.1.0 — 2026-11-05\n\nsecond\n"
-    assert release_check._duplicate_heading_errors(text) == [
-        "CHANGELOG has duplicate entries for 0.1.0"
-    ]
-
-
-def test_real_changelog_has_no_duplicate_headings() -> None:
-    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert release_check._duplicate_heading_errors(text) == []
-
-
-def test_checksum_errors_accept_matching_files(tmp_path: Path) -> None:
-    wheel = tmp_path / "python_mcp_bootstrap-0.1.0-py3-none-any.whl"
-    sdist = tmp_path / "python_mcp_bootstrap-0.1.0.tar.gz"
-    wheel.write_bytes(b"wheel")
-    sdist.write_bytes(b"sdist")
-    lines = []
-    for artifact in (wheel, sdist):
-        digest = release_check._sha256(artifact)
-        lines.append(f"{digest}  ./{artifact.name}")
-    (tmp_path / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-    assert _checksum_errors(tmp_path, "0.1.0") == []
-
-
-def test_checksum_errors_detect_mismatch_and_missing(tmp_path: Path) -> None:
-    wheel = tmp_path / "python_mcp_bootstrap-0.1.0-py3-none-any.whl"
-    wheel.write_bytes(b"tampered")
-    (tmp_path / "SHA256SUMS").write_text(f"{'0' * 64}  {wheel.name}\n", encoding="utf-8")
-
-    errors = _checksum_errors(tmp_path, "0.1.0")
-    assert any("digest mismatch" in error for error in errors)
-    assert any("tar.gz" in error for error in errors)
-
-
-def test_check_requires_a_notes_file(tmp_path: Path) -> None:
-    failures = check(tmp_path, allow_dirty=True)
-    assert any("pyproject.toml" in failure for failure in failures)
-
-
-def test_package_version_requires_a_version_literal(tmp_path: Path) -> None:
-    init = tmp_path / "src" / "python_mcp_bootstrap" / "__init__.py"
-    init.parent.mkdir(parents=True)
-    init.write_text("", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="no __version__"):
-        package_version(tmp_path)
-
-
-def test_tracked_text_skips_unreadable_files(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        release_check,
-        "_git",
-        lambda *_args: SimpleNamespace(returncode=0, stdout="missing.txt\n", stderr=""),
-    )
-    assert release_check._tracked_text(ROOT) == {}
-
-
-def test_repo_slug_returns_none_without_a_remote(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
-    monkeypatch.setattr(
-        release_check,
-        "_git",
-        lambda *_args: SimpleNamespace(returncode=1, stdout="", stderr=""),
-    )
-    assert release_check._repo_slug(ROOT) is None
-
-
-@pytest.mark.parametrize(
-    "raw",
-    ["", "  \n\t ", '{"not": "a list"}', '[{"tag_name": "v1"}]'],
-)
-def test_parse_release_pages_ignores_non_list_pages(raw: str) -> None:
-    pages = release_check._parse_release_pages(raw)
-    assert all(isinstance(page, dict) for page in pages)
-
-
-def test_release_assets_handles_a_missing_assets_list(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _install_fake_gh(
-        monkeypatch,
-        tmp_path,
-        releases=[{"tag_name": "v0.1.0"}],
-        contents={},
-    )
-    g = release_check.shutil.which("gh")
-    assert g is not None
-    assert release_check._release_assets(ROOT, g, "v0.1.0", "owner/repo") == {}
-
-
-def test_release_asset_check_skips_without_a_repo_slug(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(release_check.shutil, "which", lambda _name: "/fake/gh")
-    monkeypatch.setattr(release_check, "_repo_slug", lambda _root: None)
-    assert _release_asset_errors(ROOT, "v0.1.0", "0.1.0") == []
-    assert "cannot determine the repository" in capsys.readouterr().err
-
-
-def test_checksum_errors_report_malformed_and_missing_entries(tmp_path: Path) -> None:
-    wheel = tmp_path / "python_mcp_bootstrap-0.1.0-py3-none-any.whl"
-    wheel.write_bytes(b"wheel")
-    (tmp_path / "SHA256SUMS").write_text(
-        "not-a-valid-line\n" + f"{'0' * 64}  absent.bin\n" + f"{'1' * 64}  {wheel.name}\n",
-        encoding="utf-8",
-    )
-    errors = _checksum_errors(tmp_path, "0.1.0")
-    assert any("malformed SHA256SUMS" in error for error in errors)
-    assert any("missing asset absent.bin" in error for error in errors)
-    assert any("does not list" in error and "tar.gz" in error for error in errors)
-
-
-def test_check_reports_unreadable_pyproject(tmp_path: Path) -> None:
-    (tmp_path / "pyproject.toml").write_text("not = [toml", encoding="utf-8")
-    failures = check(tmp_path, allow_dirty=True)
-    assert any("unreadable pyproject.toml" in failure for failure in failures)
-
-
-def test_check_reports_a_non_git_tree(tmp_path: Path) -> None:
-    failures = check(tmp_path, allow_dirty=False)
-    assert any("not a Git checkout" in failure for failure in failures)
-
-
-def test_check_reports_machine_specific_tracked_text(tmp_path: Path) -> None:
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    volume_path = "/Vol" + "umes/external/project"
-    home_path = "/Us" + "ers/alice/project"
-    (tmp_path / "notes.txt").write_text(
-        f"built in {volume_path}\ncloned in {home_path}\n",
-        encoding="utf-8",
-    )
-    scripts = tmp_path / "scripts"
-    scripts.mkdir()
-    (scripts / "release_check.py").write_text(
-        "/Vol" + "umes/ignored-here\n" + "/Us" + "ers/ignored-here\n",
-        encoding="utf-8",
-    )
-    subprocess.run(
-        ["git", "-C", str(tmp_path), "add", "notes.txt", "scripts/release_check.py"],
-        check=True,
-    )
-    failures = check(tmp_path, allow_dirty=True)
-    flagged = [failure for failure in failures if "machine-specific" in failure]
-    assert any("notes.txt" in failure and "/Vol" + "umes/" in failure for failure in flagged)
-    assert any("notes.txt" in failure and "/Us" + "ers/" in failure for failure in flagged)
-    assert not any("scripts/release_check.py" in failure for failure in flagged)
-
-
-def test_main_reports_failures_and_success(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(release_check, "check", lambda **_kwargs: ["boom"])
-    assert release_check.main(["--allow-dirty"]) == 1
-    assert "release check failed: boom" in capsys.readouterr().err
-
-    monkeypatch.setattr(release_check, "check", lambda **_kwargs: [])
-    assert release_check.main(["--allow-dirty"]) == 0
-    assert "release check: ok" in capsys.readouterr().out
-
-
-def test_core_constants_are_read_from_the_source() -> None:
-    constants = release_check._core_constants(ROOT / "src" / "python_mcp_bootstrap" / "core.py")
-    assert constants == (bootstrap_core.PIN, bootstrap_core.REQUIRED)
-
-
-def test_core_constants_missing_is_reported(tmp_path: Path) -> None:
-    core_path = tmp_path / "core.py"
-    core_path.write_text("PIN = 1\n", encoding="utf-8")
-    assert release_check._core_constants(core_path) is None
-
-
-def _release_tree(root: Path) -> None:
+    payloads["SHA256SUMS"] = (sums + "\n").encode("utf-8")
+    if tamper:
+        payloads[wheel] = b"tampered"
+    if drop is not None:
+        payloads.pop(drop, None)
+    return payloads
+
+
+def _release_tree(root: Path, *, version: str = "0.1.0") -> None:
     package = root / "src" / "python_mcp_bootstrap"
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
     (package / "core.py").write_text(
-        'PIN = "3.15.2"\nREQUIRED: Version = (3, 12, 0)\n', encoding="utf-8"
+        'PIN = "3.15"\nREQUIRED: tuple[int, int, int] = (3, 12, 0)\n',
+        encoding="utf-8",
     )
     (root / "pyproject.toml").write_text(
         "[project]\n"
@@ -537,66 +99,363 @@ def _release_tree(root: Path) -> None:
         encoding="utf-8",
     )
     (root / ".python-version").write_text("3.15\n", encoding="utf-8")
-    (root / "CHANGELOG.md").write_text("# Changelog\n\n## 0.1.0 — 2026-01-01\n", encoding="utf-8")
+    (root / "CHANGELOG.md").write_text(
+        f"# Changelog\n\n## {version} — 2026-01-01\n", encoding="utf-8"
+    )
     notes = root / "docs" / "releases"
-    notes.mkdir(parents=True)
-    (notes / "0.1.0.md").write_text("notes\n", encoding="utf-8")
+    notes.mkdir(parents=True, exist_ok=True)
+    (notes / f"{version}.md").write_text("notes\n", encoding="utf-8")
     (root / "docs" / "integration.md").write_text("", encoding="utf-8")
     (root / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+    minor = ".".join(version.split(".")[:2]) + ".x"
     (root / "SECURITY.md").write_text(
-        "# Security policy\n\n| Version | Supported |\n|---|---|\n| 0.1.x | yes |\n",
+        f"# Security policy\n\n| Version | Supported |\n|---|---|\n| {minor} | yes |\n",
         encoding="utf-8",
     )
     scripts = root / "scripts"
-    scripts.mkdir()
+    scripts.mkdir(exist_ok=True)
     (scripts / "vendor.py").write_text("", encoding="utf-8")
+
+
+def _write_dist(
+    dist: Path,
+    version: str,
+    *,
+    tamper: bool = False,
+    dot_slash_prefix: bool = False,
+) -> None:
+    dist.mkdir(parents=True, exist_ok=True)
+    wheel_name, sdist_name = artifact_names(version)
+    payloads = {wheel_name: b"wheel-bytes", sdist_name: b"sdist-bytes"}
+    prefix = "./" if dot_slash_prefix else ""
+    lines: list[str] = []
+    for name, payload in payloads.items():
+        (dist / name).write_bytes(payload)
+        lines.append(f"{hashlib.sha256(payload).hexdigest()}  {prefix}{name}")
+    (dist / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if tamper:
+        (dist / wheel_name).write_bytes(b"tampered")
+
+
+def _init_git_repo(root: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(root), "-c", "commit.gpgsign=false", "commit", "-qm", "init"],
+        check=True,
+    )
+
+
+def _local_tag_is_annotated(tag: str) -> bool:
+    """Return whether ``tag`` exists locally as an annotated tag object."""
+
+    result = subprocess.run(
+        ["git", "-C", str(ROOT), "cat-file", "-t", f"refs/tags/{tag}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0 and result.stdout.strip() == "tag"
+
+
+def test_current_tree_is_release_ready() -> None:
+    result = run_check(ROOT, allow_dirty=True)
+    assert result.ok
+    assert result.failures == []
+
+
+def test_version_policy_reads_core_constants() -> None:
+    policy = VersionPolicy.from_core(ROOT / "src" / "python_mcp_bootstrap" / "core.py")
+    assert policy is not None
+    assert (policy.pin, policy.required) == (bootstrap_core.PIN, bootstrap_core.REQUIRED)
+    assert policy.syntax_error is None
+    assert not policy.imports_mcp
+
+
+@pytest.mark.parametrize(
+    ("pyproject_body", "expected"),
+    [
+        (
+            "[project]\n"
+            'name = "python-mcp-bootstrap"\n'
+            'dynamic = ["version"]\n'
+            'version = "0.1.5"\n'
+            'requires-python = ">=3.12"\n'
+            'license = "MIT"\n'
+            '\n[tool.hatch.version]\npath = "src/python_mcp_bootstrap/__init__.py"\n',
+            "static version",
+        ),
+        (
+            "[project]\n"
+            'name = "python-mcp-bootstrap"\n'
+            'requires-python = ">=3.12"\n'
+            'license = "MIT"\n'
+            '\n[tool.hatch.version]\npath = "src/python_mcp_bootstrap/__init__.py"\n',
+            "must be dynamic",
+        ),
+        (
+            "[project]\n"
+            'name = "python-mcp-bootstrap"\n'
+            'dynamic = ["version"]\n'
+            'requires-python = ">=3.12"\n'
+            'license = "MIT"\n'
+            '\n[tool.hatch.version]\npath = "src/other/__init__.py"\n',
+            "hatch version path",
+        ),
+        (
+            "[project]\n"
+            'name = "python-mcp-bootstrap"\n'
+            'dynamic = ["version"]\n'
+            'requires-python = ">=3.12"\n'
+            'license = "MIT"\n',
+            "hatch version path",
+        ),
+        ("not = [toml", "unreadable pyproject.toml"),
+    ],
+)
+def test_version_configuration_errors_are_reported(
+    tmp_path: Path, pyproject_body: str, expected: str
+) -> None:
+    _release_tree(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(pyproject_body, encoding="utf-8")
+
+    result = run_check(tmp_path, allow_dirty=True)
+    assert not result.ok
+    assert any(expected in failure for failure in result.failures)
+
+
+@pytest.mark.skipif(
+    not _local_tag_is_annotated(f"v{package_version(ROOT)}"),
+    reason="release tag is absent or not annotated; CI restores it after checkout",
+)
+def test_matching_release_tag_passes() -> None:
+    version = package_version(ROOT)
+    store = InMemoryReleaseStore(assets=_release_assets_fixture(version))
+    result = run_check(ROOT, allow_dirty=True, tag=f"v{version}", releases=store)
+    assert result.ok
+    assert result.skips == []
+
+
+def test_mismatched_release_tag_fails(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    result = run_check(tmp_path, allow_dirty=True, tag="v9.9.9", releases=InMemoryReleaseStore())
+    assert any("tag" in failure for failure in result.failures)
+
+
+def test_tag_check_enforces_annotated_tags_and_skips_missing(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    _init_git_repo(tmp_path)
+    store = InMemoryReleaseStore(assets=_release_assets_fixture())
+
+    # Absent tag is reported as a skip, not a failure.
+    missing = run_check(tmp_path, tag="v0.1.0", releases=store)
+    assert missing.ok
+    assert any("not present" in skip for skip in missing.skips)
+
+    # Lightweight tag fails.
+    subprocess.run(["git", "-C", str(tmp_path), "tag", "v0.1.0"], check=True)
+    light = run_check(tmp_path, tag="v0.1.0", releases=store)
+    assert any("not annotated" in failure for failure in light.failures)
+
+    # Annotated tag passes cleanly with no skips.
+    subprocess.run(["git", "-C", str(tmp_path), "tag", "-d", "v0.1.0"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "tag", "-a", "v0.1.0", "-m", "release"], check=True)
+    annotated = run_check(tmp_path, tag="v0.1.0", releases=store)
+    assert annotated.ok
+    assert annotated.skips == []
+
+
+def test_release_assets_verify_matching_and_dot_slash_sums(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    for dot_slash in (False, True):
+        store = InMemoryReleaseStore(
+            assets=_release_assets_fixture(dot_slash_prefix=dot_slash),
+        )
+        result = run_check(tmp_path, allow_dirty=True, tag="v0.1.0", releases=store)
+        assert result.ok
+
+
+def test_unreadable_release_store_records_skip_without_failing(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    store = InMemoryReleaseStore(
+        assets=None,
+        skip_reason="release check: release 'v0.1.0' is not readable; skipping asset check",
+    )
+    result = run_check(tmp_path, allow_dirty=True, tag="v0.1.0", releases=store)
+    assert result.ok
+    assert any("not readable" in skip for skip in result.skips)
+
+
+@pytest.mark.parametrize("missing", list(required_asset_names("0.1.0")))
+def test_every_required_asset_is_enforced(tmp_path: Path, missing: str) -> None:
+    _release_tree(tmp_path)
+    store = InMemoryReleaseStore(assets=_release_assets_fixture(drop=missing))
+
+    result = run_check(tmp_path, allow_dirty=True, tag="v0.1.0", releases=store)
+    assert any("missing asset" in failure and missing in failure for failure in result.failures)
+
+
+def test_checksum_mismatch_is_reported(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    store = InMemoryReleaseStore(assets=_release_assets_fixture(tamper=True))
+
+    result = run_check(tmp_path, allow_dirty=True, tag="v0.1.0", releases=store)
+    assert any("digest mismatch" in failure for failure in result.failures)
+
+
+def test_asset_download_failure_is_reported(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    wheel, _sdist = artifact_names("0.1.0")
+    store = InMemoryReleaseStore(
+        assets=_release_assets_fixture(),
+        failing_downloads={wheel},
+    )
+
+    result = run_check(tmp_path, allow_dirty=True, tag="v0.1.0", releases=store)
+    assert any("could not be downloaded" in failure for failure in result.failures)
+
+
+def test_malformed_and_missing_sha256sums_entries_are_reported(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    dist = tmp_path / "dist"
+    _write_dist(dist, "0.1.0")
+    wheel, _sdist = artifact_names("0.1.0")
+    (dist / "SHA256SUMS").write_text(
+        "not-a-valid-line\n" + f"{'0' * 64}  absent.bin\n" + f"{'1' * 64}  {wheel}\n",
+        encoding="utf-8",
+    )
+
+    result = run_check(tmp_path, allow_dirty=True, dist=dist)
+    assert any("malformed SHA256SUMS" in failure for failure in result.failures)
+    assert any("missing asset absent.bin" in failure for failure in result.failures)
+    assert any("digest mismatch" in failure for failure in result.failures)
+    assert any("does not list" in failure and "tar.gz" in failure for failure in result.failures)
+
+
+def test_changelog_duplicate_heading_is_reported(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    (tmp_path / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## 0.1.0 — 2026-11-04\n\nfirst\n\n## 0.1.0 — 2026-11-05\n\nsecond\n",
+        encoding="utf-8",
+    )
+
+    result = run_check(tmp_path, allow_dirty=True)
+    assert "CHANGELOG has duplicate entries for 0.1.0" in result.failures
+
+
+def test_check_requires_metadata_and_version_literal(tmp_path: Path) -> None:
+    result = run_check(tmp_path, allow_dirty=True)
+    assert any("pyproject.toml" in failure for failure in result.failures)
+
+    init = tmp_path / "src" / "python_mcp_bootstrap" / "__init__.py"
+    init.parent.mkdir(parents=True)
+    init.write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="no __version__"):
+        package_version(tmp_path)
+
+
+def test_check_reports_non_git_and_dirty_trees(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    non_git = run_check(tmp_path, allow_dirty=False)
+    assert any("not a Git checkout" in failure for failure in non_git.failures)
+
+    _init_git_repo(tmp_path)
+    assert run_check(tmp_path, allow_dirty=False).ok
+
+    (tmp_path / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+    dirty = run_check(tmp_path, allow_dirty=False)
+    assert any("working tree is dirty" in failure for failure in dirty.failures)
+
+
+def test_check_reports_machine_specific_tracked_text(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    volume_path = "/Vol" + "umes/external/project"
+    home_path = "/Us" + "ers/alice/project"
+    (tmp_path / "notes.txt").write_text(
+        f"built in {volume_path}\ncloned in {home_path}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "scripts" / "release_check.py").write_text(
+        "/Vol" + "umes/ignored-here\n" + "/Us" + "ers/ignored-here\n",
+        encoding="utf-8",
+    )
+    _init_git_repo(tmp_path)
+
+    result = run_check(tmp_path, allow_dirty=True)
+    flagged = [failure for failure in result.failures if "machine-specific" in failure]
+    assert any("notes.txt" in failure and "/Vol" + "umes/" in failure for failure in flagged)
+    assert any("notes.txt" in failure and "/Us" + "ers/" in failure for failure in flagged)
+    assert not any("scripts/release_check.py" in failure for failure in flagged)
 
 
 def test_check_requires_security_policy_for_current_minor_line(tmp_path: Path) -> None:
     _release_tree(tmp_path)
-    assert check(tmp_path, allow_dirty=True) == []
+    assert run_check(tmp_path, allow_dirty=True).ok
 
     (tmp_path / "SECURITY.md").write_text(
         "# Security policy\n\n| Version | Supported |\n|---|---|\n| 0.1.x | Yes |\n",
         encoding="utf-8",
     )
-    assert check(tmp_path, allow_dirty=True) == []
+    assert run_check(tmp_path, allow_dirty=True).ok
 
     (tmp_path / "SECURITY.md").write_text(
         "# Security policy\n\n| Version | Supported |\n|---|---|\n| 0.0.x | yes |\n",
         encoding="utf-8",
     )
-    stale_failures = check(tmp_path, allow_dirty=True)
-    assert any("SECURITY.md" in failure and "0.1.x" in failure for failure in stale_failures)
+    stale = run_check(tmp_path, allow_dirty=True)
+    assert any("SECURITY.md" in failure and "0.1.x" in failure for failure in stale.failures)
 
     (tmp_path / "SECURITY.md").write_text(
         "# Security policy\n\n| Version | Supported |\n|---|---|\n| 0.1.x | no |\n",
         encoding="utf-8",
     )
-    unsupported_failures = check(tmp_path, allow_dirty=True)
-    assert any("SECURITY.md" in failure and "0.1.x" in failure for failure in unsupported_failures)
+    unsupported = run_check(tmp_path, allow_dirty=True)
+    assert any("SECURITY.md" in failure and "0.1.x" in failure for failure in unsupported.failures)
 
     (tmp_path / "SECURITY.md").unlink()
-    missing_failures = check(tmp_path, allow_dirty=True)
-    assert any("missing SECURITY.md" in failure for failure in missing_failures)
+    missing = run_check(tmp_path, allow_dirty=True)
+    assert any("missing SECURITY.md" in failure for failure in missing.failures)
 
 
-def test_check_fails_when_pin_file_disagrees_with_core(tmp_path: Path) -> None:
+def test_check_fails_when_pin_file_or_core_violates_policy(tmp_path: Path) -> None:
     _release_tree(tmp_path)
     (tmp_path / ".python-version").write_text("9.9.9\n", encoding="utf-8")
-
-    failures = check(tmp_path, allow_dirty=True)
+    failures = run_check(tmp_path, allow_dirty=True).failures
     assert any("python pin line is not 3.15" in failure for failure in failures)
 
-
-def test_check_reports_unreadable_core_constants(tmp_path: Path) -> None:
     _release_tree(tmp_path)
     (tmp_path / "src" / "python_mcp_bootstrap" / "core.py").write_text(
         "undefined = True\n", encoding="utf-8"
     )
+    unreadable = run_check(tmp_path, allow_dirty=True).failures
+    assert any("cannot read PIN and REQUIRED" in failure for failure in unreadable)
 
-    failures = check(tmp_path, allow_dirty=True)
-    assert any("cannot read PIN and REQUIRED" in failure for failure in failures)
+    _release_tree(tmp_path)
+    (tmp_path / "src" / "python_mcp_bootstrap" / "core.py").write_text(
+        'PIN = "3.15"\nREQUIRED: tuple[int, int, int] = (3, 12, 0)\nimport mcp\n',
+        encoding="utf-8",
+    )
+    imports_mcp = run_check(tmp_path, allow_dirty=True).failures
+    assert any("imports mcp" in failure for failure in imports_mcp)
+
+
+def test_nonzero_floor_patch_is_rejected(tmp_path: Path) -> None:
+    """AC-boot-ver-6"""
+
+    _release_tree(tmp_path)
+    core_path = tmp_path / "src" / "python_mcp_bootstrap" / "core.py"
+    core_path.write_text(
+        'PIN = "3.15.2"\nREQUIRED: Version = (3, 12, 1)\n',
+        encoding="utf-8",
+    )
+    failures = run_check(tmp_path, allow_dirty=True).failures
+    assert any("3.12.1" in failure and "must use patch 0" in failure for failure in failures)
+    assert not any("requires-python is not" in failure for failure in failures)
+    policy = VersionPolicy.from_core(core_path)
+    assert policy is not None
+    assert policy.requires_python == ">=3.12"
 
 
 def _publish_workflow() -> Path | None:
@@ -615,25 +474,12 @@ def test_publish_workflow_checks_the_distribution_directory() -> None:
     assert 'python scripts/release_check.py --tag "$TAG" --dist dist' in text
 
 
-def _write_dist(dist: Path, version: str, *, tamper: bool = False) -> None:
-    dist.mkdir(parents=True, exist_ok=True)
-    wheel_name, sdist_name = release_check._artifact_names(version)
-    payloads = {wheel_name: b"wheel-bytes", sdist_name: b"sdist-bytes"}
-    lines: list[str] = []
-    for name, payload in payloads.items():
-        (dist / name).write_bytes(payload)
-        lines.append(f"{hashlib.sha256(payload).hexdigest()}  {name}")
-    (dist / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    if tamper:
-        (dist / wheel_name).write_bytes(b"tampered")
-
-
 def test_check_owns_asset_names_and_distribution_checksum(tmp_path: Path) -> None:
     """AC-boot-rel-2"""
 
     version = "0.1.0"
-    names = release_check._required_asset_names(version)
-    wheel_name, sdist_name = release_check._artifact_names(version)
+    names = required_asset_names(version)
+    wheel_name, sdist_name = artifact_names(version)
     assert names[0] == wheel_name
     assert names[1] == sdist_name
     assert "SHA256SUMS" in names
@@ -644,52 +490,58 @@ def test_check_owns_asset_names_and_distribution_checksum(tmp_path: Path) -> Non
     checker = Path(release_check.__file__).read_text(encoding="utf-8")
     assert "sha256sum" not in checker
 
+    _release_tree(tmp_path, version=version)
     dist = tmp_path / "dist"
-    _write_dist(dist, version)
-    assert release_check._dist_errors(dist, version) == []
-    absent = release_check._dist_errors(tmp_path / "absent", version)
+    _write_dist(dist, version, dot_slash_prefix=True)
+    assert run_check(tmp_path, allow_dirty=True, dist=dist).ok
+
+    absent = run_check(tmp_path, allow_dirty=True, dist=tmp_path / "absent").failures
     assert any("not a directory" in error for error in absent)
 
     _write_dist(dist, version, tamper=True)
-    assert any("digest mismatch" in error for error in release_check._dist_errors(dist, version))
+    tampered = run_check(tmp_path, allow_dirty=True, dist=dist).failures
+    assert any("digest mismatch" in error for error in tampered)
 
 
 def test_distribution_directory_problems_are_reported(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """AC-boot-rel-3"""
 
-    version = package_version(ROOT)
-    tag = f"v{version}"
-    monkeypatch.setattr(release_check, "_tag_problem", lambda *_args: None)
-    monkeypatch.setattr(release_check.shutil, "which", lambda _name: None)
+    _release_tree(tmp_path)
+    tag = "v0.1.0"
+    skipped_store = InMemoryReleaseStore(
+        assets=None,
+        skip_reason="release check: gh not found; skipping GitHub release asset check",
+    )
 
     empty = tmp_path / "empty"
     empty.mkdir()
-    failures = check(ROOT, allow_dirty=True, tag=tag, dist=empty)
+    failures = check(tmp_path, allow_dirty=True, tag=tag, dist=empty, releases=skipped_store)
     assert any("dist is missing" in failure for failure in failures)
     assert "skipping" in capsys.readouterr().err
 
     good = tmp_path / "good"
-    _write_dist(good, version)
-    assert check(ROOT, allow_dirty=True, tag=tag, dist=good) == []
+    _write_dist(good, "0.1.0")
+    assert check(tmp_path, allow_dirty=True, tag=tag, dist=good, releases=skipped_store) == []
     assert "skipping" in capsys.readouterr().err
 
-    releases, contents = _release_fixture(version)
-    _install_fake_gh(monkeypatch, tmp_path, releases=releases, contents=contents, unreadable=True)
+    unreadable_store = InMemoryReleaseStore(
+        assets=None,
+        skip_reason="release check: release 'v0.1.0' is not readable; skipping asset check",
+    )
     bad = tmp_path / "bad"
-    _write_dist(bad, version, tamper=True)
-    failures = check(ROOT, allow_dirty=True, tag=tag, dist=bad)
+    _write_dist(bad, "0.1.0", tamper=True)
+    failures = check(tmp_path, allow_dirty=True, tag=tag, dist=bad, releases=unreadable_store)
     assert any("digest mismatch" in failure for failure in failures)
     assert "not readable" in capsys.readouterr().err
-    assert check(ROOT, allow_dirty=True, tag=tag, dist=good) == []
+    assert check(tmp_path, allow_dirty=True, tag=tag, dist=good, releases=unreadable_store) == []
     assert "not readable" in capsys.readouterr().err
 
     bare = tmp_path / "bare"
     bare.mkdir()
-    unreadable = check(bare, allow_dirty=True, dist=bare)
+    unreadable = run_check(bare, allow_dirty=True, dist=bare).failures
     assert any("package version is unreadable" in failure for failure in unreadable)
 
     workflow = _publish_workflow()
@@ -728,32 +580,139 @@ def test_contributor_guide_uses_the_release_check() -> None:
     assert "sha256sum" not in text
 
 
-def test_nonzero_floor_patch_is_rejected(tmp_path: Path) -> None:
-    """AC-boot-ver-6"""
-
-    _release_tree(tmp_path)
-    core_path = tmp_path / "src" / "python_mcp_bootstrap" / "core.py"
-    core_path.write_text(
-        'PIN = "3.15.2"\nREQUIRED: Version = (3, 12, 1)\n',
-        encoding="utf-8",
-    )
-    failures = check(tmp_path, allow_dirty=True)
-    assert any("3.12.1" in failure and "must use patch 0" in failure for failure in failures)
-    assert not any("requires-python is not" in failure for failure in failures)
-    assert release_check._metadata_requires_python((3, 12, 1)) == ">=3.12"
-
-
-def test_main_accepts_a_distribution_directory(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_main_reports_skips_failures_and_success(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
 ) -> None:
     seen: dict[str, object] = {}
 
-    def fake_check(**kwargs: object) -> list[str]:
+    def fake_fail(**kwargs: object) -> CheckResult:
         seen.update(kwargs)
-        return []
+        return CheckResult(failures=["boom"], skips=["notice"])
 
-    monkeypatch.setattr(release_check, "check", fake_check)
-    assert release_check.main(["--allow-dirty", "--dist", str(tmp_path)]) == 0
+    monkeypatch.setattr(release_check, "run_check", fake_fail)
+    assert release_check.main(["--allow-dirty", "--dist", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert "notice" in err
+    assert "release check failed: boom" in err
     assert seen["dist"] == tmp_path
     assert seen["allow_dirty"] is True
     assert seen["tag"] is None
+
+    monkeypatch.setattr(
+        release_check, "run_check", lambda **_kwargs: CheckResult(failures=[], skips=[])
+    )
+    assert release_check.main(["--allow-dirty"]) == 0
+    assert "release check: ok" in capsys.readouterr().out
+
+
+# --- Focused GhCliReleaseStore production-adapter tests ---
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://github.com/owner/repo", "owner/repo"),
+        ("https://github.com/owner/repo.git", "owner/repo"),
+        ("git@github.com:owner/repo.git", "owner/repo"),
+        ("ssh://git@github.com/owner/repo.git", "owner/repo"),
+        ("https://example.com/owner/repo", None),
+    ],
+)
+def test_gh_adapter_slug_from_remote(url: str, expected: str | None) -> None:
+    assert GhCliReleaseStore.slug_from_remote(url) == expected
+
+
+def test_gh_adapter_repo_slug_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    assert GhCliReleaseStore.repo_slug(tmp_path) == "owner/repo"
+
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    assert GhCliReleaseStore.repo_slug(tmp_path) is None
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "remote", "add", "origin", "git@github.com:owner/repo.git"],
+        check=True,
+    )
+    assert GhCliReleaseStore.repo_slug(tmp_path) == "owner/repo"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_count"),
+    [
+        ("", 0),
+        ("  \n\t ", 0),
+        ('{"not": "a list"}', 0),
+        ('[{"tag_name": "v1"}]\n[{"tag_name": "v2"}]', 2),
+    ],
+)
+def test_gh_adapter_parse_release_pages(raw: str, expected_count: int) -> None:
+    pages = GhCliReleaseStore.parse_release_pages(raw)
+    assert len(pages) == expected_count
+    assert all(isinstance(page, dict) for page in pages)
+
+
+def test_gh_adapter_list_and_fetch_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    store = GhCliReleaseStore()
+
+    # Missing gh binary skips.
+    monkeypatch.setattr(release_check.shutil, "which", lambda _name: None)
+    listing = store.list_assets(tmp_path, "v0.1.0")
+    assert listing.names is None
+    assert listing.skip_reason is not None and "gh not found" in listing.skip_reason
+
+    # Missing repo slug skips.
+    monkeypatch.setattr(release_check.shutil, "which", lambda _name: "/fake/gh")
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    listing = store.list_assets(tmp_path, "v0.1.0")
+    assert listing.names is None
+    assert listing.skip_reason is not None and "cannot determine" in listing.skip_reason
+
+    # Unreadable gh API response skips.
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    monkeypatch.setattr(
+        release_check.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=1, stdout="", stderr=""),
+    )
+    listing = store.list_assets(tmp_path, "v0.1.0")
+    assert listing.names is None
+    assert listing.skip_reason is not None and "not readable" in listing.skip_reason
+
+    # Release present without assets list returns empty frozenset.
+    monkeypatch.setattr(
+        release_check.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0, stdout='[{"tag_name": "v0.1.0", "draft": true}]', stderr=""
+        ),
+    )
+    listing = store.list_assets(tmp_path, "v0.1.0")
+    assert listing.names == frozenset()
+    assert store.fetch_asset(tmp_path, "v0.1.0", "missing") is None
+
+    # Release absent from pages skips.
+    listing = store.list_assets(tmp_path, "v9.9.9")
+    assert listing.names is None
+    assert listing.skip_reason is not None and "not readable" in listing.skip_reason
+    assert store.fetch_asset(tmp_path, "v9.9.9", "anything") is None
+
+    # Listed asset downloads bytes and handles download failure.
+    responses = iter(
+        [
+            SimpleNamespace(
+                returncode=0,
+                stdout='[{"tag_name": "v0.1.0", "assets": [{"name": "SHA256SUMS", "id": 42}]}]',
+                stderr="",
+            ),
+            SimpleNamespace(returncode=0, stdout=b"digest  file\n", stderr=b""),
+            SimpleNamespace(returncode=1, stdout=b"", stderr=b"err"),
+        ]
+    )
+    monkeypatch.setattr(release_check.subprocess, "run", lambda *_args, **_kwargs: next(responses))
+    listing = store.list_assets(tmp_path, "v0.1.0")
+    assert listing.names == frozenset({"SHA256SUMS"})
+    assert store.fetch_asset(tmp_path, "v0.1.0", "SHA256SUMS") == b"digest  file\n"
+    assert store.fetch_asset(tmp_path, "v0.1.0", "SHA256SUMS") is None
