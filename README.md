@@ -86,8 +86,10 @@ PyPI installs require Python 3.12+. Vendoring `core.py` remains the recommended
 pattern for pre-install wrappers (see
 [Vendoring](https://github.com/4zhmv6zvj2-afk/python-mcp-bootstrap/blob/main/README.md#vendoring)):
 it is auth-free, needs no pip or PyPI at first run, and keeps the wrapper
-importable before the app's dependencies exist. The core is kept to 3.12 syntax
-and standard library only so it stays importable on the floor.
+importable before the app's dependencies exist. The core is kept to Python 3.9+
+syntax and standard library only so a vendored wrapper can run under older
+system interpreters, report `python_too_old`, and provision the pinned Python
+(`3.15` by default) when `--install-python` is passed.
 
 GitHub releases from `v0.1.2` onward attach the wheel, the sdist,
 `SHA256SUMS`, Sigstore signature bundles (`.sigstore.json`), and a signed
@@ -183,9 +185,11 @@ without duplicating flags already in `install_args`). Failures return
 `build_requirements_failed` or `runtime_requirements_failed` before the project
 install starts.
 
-The core is one stdlib-only file, `core.py`. It must stay importable on Python
-3.12 because it runs before the app's dependencies are installed; 3.12 is also
-the supported floor, and CI runs the suite on the 3.12–3.15 lines.
+The core is one stdlib-only file, `core.py`. It stays importable and runnable on
+Python 3.9+ so a pre-install wrapper can detect older system interpreters and
+provision the pinned Python (`3.15` by default) before the app's dependencies
+are installed; 3.12 is the supported application floor, and CI runs the suite on
+the 3.12–3.15 lines plus a Python 3.9 smoke check.
 
 ### Vendoring
 

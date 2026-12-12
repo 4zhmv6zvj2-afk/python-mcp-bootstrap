@@ -214,6 +214,11 @@ def test_find_uv_prefers_path(monkeypatch: pytest.MonkeyPatch) -> None:
     assert find_uv() == "/fake/uv"
 
 
+def test_core_stays_parseable_on_python_39() -> None:
+    source = Path(core.__file__).read_text(encoding="utf-8")
+    ast.parse(source, filename=str(core.__file__), feature_version=(3, 9))
+
+
 def test_core_stays_parseable_on_python_312() -> None:
     source = Path(core.__file__).read_text(encoding="utf-8")
     ast.parse(source, filename=str(core.__file__), feature_version=(3, 12))

@@ -112,17 +112,17 @@ pass `"--no-build-isolation"` in `install_args` continue to work without changes
 
 ## Python floor and vendoring
 
-The package floor is Python 3.12: `requires-python = ">=3.12"`, and the core
-checks `sys.version_info >= (3, 12)`. A consumer may raise
-`BootstrapSpec.required` when it needs a newer interpreter, but the package
-itself supports 3.12.
+The package floor is Python 3.12: `requires-python = ">=3.12"`, and `REQUIRED`
+defaults to `(3, 12, 0)`. A consumer may raise `BootstrapSpec.required` when
+it needs a newer interpreter, while the package itself targets 3.12+.
 
 Vendoring `core.py` remains the recommended pattern for pre-install wrappers,
-not a workaround for the package floor. It keeps the first-run path auth-free
-and independent of pip or PyPI, so the wrapper imports before the application's
-dependencies exist. Vendored code is held to 3.12 syntax and standard library
-only, which is why the core imports nothing outside the stdlib and never
-imports the MCP SDK.
+so the first-run path stays auth-free, independent of pip or PyPI, and
+importable before the application's dependencies exist. The vendored core is
+held to Python 3.9+ syntax and standard library only (and never imports the
+MCP SDK), so running a consumer's `first_run.py` under an older system Python
+(such as macOS `/usr/bin/python3` 3.9.6) cleanly reports `python_too_old` and
+supports `--install-python` to provision the pinned Python (`3.15` by default).
 
 ## Updating
 
