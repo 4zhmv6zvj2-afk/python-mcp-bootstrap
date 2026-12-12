@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -79,6 +80,71 @@ class ScriptedRunner(RunRecorder):
         result["returncode"] = code
         result["stderr"] = "" if code == 0 else "failed"
         return result
+
+
+class FakeHost:
+    """In-memory ``core._Host`` adapter for hermetic bootstrap/provision tests."""
+
+    def __init__(
+        self,
+        *,
+        env: dict[str, str] | None = None,
+        executable: str = sys.executable,
+        current: core.Version = (3, 11, 13),
+        is_windows: bool = False,
+        venv_python_override: Path | None = None,
+        uv: str | None = "/fake/uv",
+        find_uv_fn: Callable[[], str | None] | None = None,
+        run: core.Runner | None = None,
+        probe: core.Probe | None = None,
+        exec_fn: core.Exec | None = None,
+        rename_fn: Callable[[Path, Path], None] | None = None,
+    ) -> None:
+        self.env: dict[str, str] = dict(env) if env is not None else {}
+        self.executable = executable
+        self.current_version = current
+        self.is_windows = is_windows
+        self._venv_python_override = venv_python_override
+        self._uv = uv
+        self._find_uv_fn = find_uv_fn
+        self.runner: core.Runner = run if run is not None else RunRecorder()
+        self._probe: core.Probe = probe if probe is not None else (lambda _exe: (3, 15, 2))
+        self.execs = ExecRecorder()
+        self._exec_fn = exec_fn
+        self._rename_fn = rename_fn
+        self.reports: list[dict[str, Any]] = []
+
+    def venv_python(self, root: Path, venv_dir: str) -> Path:
+        if self._venv_python_override is not None:
+            return self._venv_python_override
+        return core._venv_python_for_platform(root, venv_dir, is_windows=self.is_windows)
+
+    def find_uv(self) -> str | None:
+        if self._find_uv_fn is not None:
+            return self._find_uv_fn()
+        return self._uv
+
+    def run(
+        self, command: list[str], cwd: Path, env: dict[str, str], timeout: int
+    ) -> dict[str, Any]:
+        return self.runner(command, cwd, env, timeout)
+
+    def probe(self, exe: str) -> core.Version | None:
+        return self._probe(exe)
+
+    def exec(self, path: str, argv: list[str], env: dict[str, str]) -> int | None:
+        if self._exec_fn is not None:
+            return self._exec_fn(path, argv, env)
+        return self.execs(path, argv, env)
+
+    def rename(self, src: Path, dst: Path) -> None:
+        if self._rename_fn is not None:
+            self._rename_fn(src, dst)
+            return
+        src.rename(dst)
+
+    def emit_report(self, payload: dict[str, Any]) -> None:
+        self.reports.append(payload)
 
 
 def _spec(**overrides: Any) -> BootstrapSpec:
@@ -345,25 +411,15 @@ def test_consent_provisions_project_local_python(tmp_path: Path) -> None:
     assert install_call[2]["UV_PYTHON_PREFERENCE"] == "only-managed"
 
 
-def test_consent_without_uv_returns_the_install_command(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_consent_without_uv_returns_the_install_command(tmp_path: Path) -> None:
     spec = _spec()
-    monkeypatch.setattr(core, "find_uv", lambda: None)
-    execs = ExecRecorder()
     runs = RunRecorder()
+    host = FakeHost(uv=None, run=runs, current=(3, 9, 6), probe=lambda _exe: None)
 
-    code = bootstrap(
-        ["--install-python"],
-        tmp_path,
-        spec,
-        exec_fn=execs,
-        run=runs,
-        current=(3, 9, 6),
-        probe=lambda _exe: None,
-    )
+    code = bootstrap(["--install-python"], tmp_path, spec, _host=host)
 
-    report = json.loads(capsys.readouterr().out)
+    assert len(host.reports) == 1
+    report = host.reports[0]
     assert code == 4
     assert report["reason"] == "needs_uv"
     assert report["app"] == "example-mcp"
@@ -372,7 +428,7 @@ def test_consent_without_uv_returns_the_install_command(
     assert "curl" not in report["tip"]
     assert "|" not in report["tip"]
     assert report["installed"] is False
-    assert execs.calls == []
+    assert host.execs.calls == []
     assert runs.calls == []
 
 
@@ -432,19 +488,17 @@ def test_a_good_running_python_calls_the_continuation(tmp_path: Path) -> None:
     assert seen == [["--verbose"]]
 
 
-def test_in_process_continuation_sets_the_env_var(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_in_process_continuation_sets_the_env_var(tmp_path: Path) -> None:
+    host = FakeHost(env={"EXAMPLE_MCP_INTERPRETER": "before"}, current=(3, 14, 10))
     seen: list[str | None] = []
 
     def main(args: list[str]) -> int:
         del args
-        seen.append(os.environ.get("EXAMPLE_MCP_INTERPRETER"))
+        seen.append(host.env.get("EXAMPLE_MCP_INTERPRETER"))
         return 0
 
     spec = _spec(package_main=main)
-    monkeypatch.setenv("EXAMPLE_MCP_INTERPRETER", "before")
-    code = bootstrap([], tmp_path, spec, run=RunRecorder(), current=(3, 14, 10))
+    code = bootstrap([], tmp_path, spec, _host=host)
     assert code == 0
     assert seen == [sys.executable]
 
@@ -618,26 +672,21 @@ def test_existing_good_venv_without_an_import_check_is_ready(tmp_path: Path) -> 
     assert runner.calls == []
 
 
-def test_venv_locked_is_reported_without_deleting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_venv_locked_is_reported_without_deleting(tmp_path: Path) -> None:
     spec = _spec()
     _fake_venv(tmp_path, spec)
 
-    def locked(_path: Path) -> Path:
-        raise OSError("locked")
+    def locked(_src: Path, _dst: Path) -> None:
+        raise OSError("locked with https://user:s3cret@example.com/pkg")
 
-    monkeypatch.setattr(core, "_move_aside", locked)
-    result = provision(
-        tmp_path,
-        spec,
-        uv="/fake/uv",
-        run=RunRecorder(),
-        probe=lambda _exe: (3, 9, 6),
-    )
+    host = FakeHost(probe=lambda _exe: (3, 9, 6), rename_fn=locked)
+    result = provision(tmp_path, spec, _host=host)
 
     assert result["ok"] is False
+    assert result["installed"] is False
     assert result["reason"] == "venv_locked"
+    assert "s3cret" not in result["detail"]
+    assert "***@" in result["detail"]
     assert (tmp_path / ".venv").is_dir()
 
 
@@ -754,16 +803,14 @@ def test_incomplete_python_override_is_a_usage_error(
     assert report["app"] == "example-mcp"
 
 
-def test_no_consent_never_looks_for_uv(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_no_consent_never_looks_for_uv(tmp_path: Path) -> None:
     def unexpected() -> str | None:
         raise AssertionError("find_uv must not run without consent")
 
-    monkeypatch.setattr(core, "find_uv", unexpected)
-    code = bootstrap([], tmp_path, _spec(), current=(3, 11, 13), probe=lambda _exe: None)
+    host = FakeHost(find_uv_fn=unexpected, current=(3, 11, 13), probe=lambda _exe: None)
+    code = bootstrap([], tmp_path, _spec(), _host=host)
     assert code == 3
-    assert json.loads(capsys.readouterr().out)["reason"] == "python_too_old"
+    assert host.reports[0]["reason"] == "python_too_old"
 
 
 def test_default_exec_uses_subprocess_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -843,56 +890,43 @@ def test_entrypoint_with_spaces_is_passed_as_one_argument(tmp_path: Path) -> Non
     assert execs.calls[0][1] == [str(python), str(tmp_path / "first run.py")]
 
 
-def test_good_running_python_without_continuation_hands_off_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_good_running_python_without_continuation_hands_off_once(tmp_path: Path) -> None:
     """The first pass may exec once, to record the handoff in ``env_var``."""
 
-    monkeypatch.delenv("EXAMPLE_MCP_INTERPRETER", raising=False)
-    execs = ExecRecorder()
-    code = bootstrap(
-        [],
-        tmp_path,
-        _spec(),
-        exec_fn=execs,
-        run=RunRecorder(),
-        current=(3, 14, 10),
-    )
+    host = FakeHost(current=(3, 14, 10))
+    code = bootstrap([], tmp_path, _spec(), _host=host)
 
     assert code == 0
-    assert len(execs.calls) == 1
-    assert execs.calls[0][0] == sys.executable
+    assert len(host.execs.calls) == 1
+    assert host.execs.calls[0][0] == sys.executable
 
 
-def test_handed_off_entrypoint_without_continuation_is_reported(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_handed_off_entrypoint_without_continuation_is_reported(tmp_path: Path) -> None:
     """Re-entry with no continuation is an error, never another exec."""
 
-    monkeypatch.setenv("EXAMPLE_MCP_INTERPRETER", sys.executable)
-    execs = ExecRecorder()
+    host = FakeHost(env={"EXAMPLE_MCP_INTERPRETER": sys.executable}, current=(3, 15, 2))
 
-    code = bootstrap([], tmp_path, _spec(), exec_fn=execs, run=RunRecorder(), current=(3, 15, 2))
+    code = bootstrap([], tmp_path, _spec(), _host=host)
 
-    report = json.loads(capsys.readouterr().out)
+    report = host.reports[0]
     assert code == 7
     assert report["reason"] == "missing_continuation"
     assert report["handed_off"] is True
-    assert execs.calls == []
+    assert host.execs.calls == []
 
 
-def test_a_stale_env_var_that_names_nothing_still_hands_off(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_stale_env_var_that_names_nothing_still_hands_off(tmp_path: Path) -> None:
     """A leftover value that is not an interpreter must not fail the first pass."""
 
-    monkeypatch.setenv("EXAMPLE_MCP_INTERPRETER", str(tmp_path / "gone" / "python"))
-    execs = ExecRecorder()
+    host = FakeHost(
+        env={"EXAMPLE_MCP_INTERPRETER": str(tmp_path / "gone" / "python")},
+        current=(3, 15, 2),
+    )
 
-    code = bootstrap([], tmp_path, _spec(), exec_fn=execs, run=RunRecorder(), current=(3, 15, 2))
+    code = bootstrap([], tmp_path, _spec(), _host=host)
 
     assert code == 0
-    assert len(execs.calls) == 1
+    assert len(host.execs.calls) == 1
 
 
 def _write_probe(tmp_path: Path, body: str) -> tuple[Path, Path]:
@@ -1048,22 +1082,17 @@ def test_move_aside_skips_dangling_symlink(tmp_path: Path) -> None:
     assert dangling.readlink().name == target.name
 
 
-def test_venv_directory_locked_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_venv_directory_locked_is_reported(tmp_path: Path) -> None:
     (tmp_path / ".venv").mkdir()
 
-    def locked(_path: Path) -> Path:
+    def locked(_src: Path, _dst: Path) -> None:
         raise OSError("locked")
 
-    monkeypatch.setattr(core, "_move_aside", locked)
-    result = provision(
-        tmp_path,
-        _spec(),
-        uv="/fake/uv",
-        run=RunRecorder(),
-        probe=lambda _exe: (3, 15, 2),
-    )
+    host = FakeHost(probe=lambda _exe: (3, 15, 2), rename_fn=locked)
+    result = provision(tmp_path, _spec(), _host=host)
 
     assert result["ok"] is False
+    assert result["installed"] is False
     assert result["reason"] == "venv_locked"
 
 
@@ -1105,22 +1134,21 @@ def test_existing_good_venv_with_missing_module_needs_repair_consent(
 def test_existing_good_venv_with_missing_module_repairs_with_consent(tmp_path: Path) -> None:
     spec = _spec()
     _fake_venv(tmp_path, spec)
-    execs = ExecRecorder()
-    runner = ScriptedRunner([1, 1, 0, 0])
+    probed: list[str] = []
 
-    code = bootstrap(
-        ["--install-python"],
-        tmp_path,
-        spec,
-        exec_fn=execs,
-        run=runner,
-        uv="/fake/uv",
-        current=(3, 11, 13),
-        probe=lambda _exe: (3, 15, 2),
-    )
+    def record_probe(exe: str) -> core.Version:
+        probed.append(exe)
+        return (3, 15, 2)
+
+    runner = ScriptedRunner([1, 0, 0])
+    host = FakeHost(run=runner, current=(3, 11, 13), probe=record_probe)
+
+    code = bootstrap(["--install-python"], tmp_path, spec, _host=host)
 
     assert code == 0
     commands = runner.commands
+    assert len(commands) == 3  # single pre-repair verify, pip install, post-repair verify
+    assert len(probed) == 2  # single pre-repair probe + post-install probe
     assert any("pip install --python" in command and "-e ." in command for command in commands)
     assert any("example_mcp" in command for command in commands)
     assert not any("python install" in command for command in commands)
@@ -1130,11 +1158,7 @@ def test_existing_good_venv_with_missing_module_repairs_with_consent(tmp_path: P
     assert (tmp_path / ".python-version").exists() is False
 
 
-def test_flat_layout_verify_import_fails_without_install(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_flat_layout_verify_import_fails_without_install(tmp_path: Path) -> None:
     """A flat package at the project root must not satisfy the check.
 
     The project's flat layout puts ``example_mcp`` on ``sys.path`` through the
@@ -1148,13 +1172,6 @@ def test_flat_layout_verify_import_fails_without_install(
     (flat / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
 
     spec = _spec()
-    execs = ExecRecorder()
-    monkeypatch.setattr(
-        core,
-        "venv_python",
-        lambda _root, _venv_dir=core.VENV_DIR: Path(sys.executable),
-    )
-
     # Premise: the module imports through the cwd when the path is not isolated.
     clean_env = {
         key: value
@@ -1164,21 +1181,20 @@ def test_flat_layout_verify_import_fails_without_install(
     plain = core.run_command([sys.executable, "-c", "import example_mcp"], tmp_path, clean_env, 60)
     assert plain["returncode"] == 0
 
-    code = bootstrap(
-        [],
-        tmp_path,
-        spec,
-        exec_fn=execs,
+    host = FakeHost(
+        env=clean_env,
+        venv_python_override=Path(sys.executable),
+        run=core.run_command,
         current=(3, 11, 13),
         probe=lambda _exe: (3, 15, 2),
     )
+    code = bootstrap([], tmp_path, spec, _host=host)
 
-    out = capsys.readouterr().out
     assert code == 6
-    report = json.loads(out)
+    report = host.reports[0]
     assert report["reason"] == "needs_install"
     assert report["installed"] is False
-    assert execs.calls == []
+    assert host.execs.calls == []
 
 
 def test_reuse_path_does_not_write_pin_ahead_of_installed_interpreter(tmp_path: Path) -> None:
@@ -1588,9 +1604,7 @@ def test_ready_venv_skips_build_requirements_check_and_install(tmp_path: Path) -
     assert result["steps"] == []
 
 
-def test_double_dash_args_are_not_reparsed_after_exec_handoff(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_double_dash_args_are_not_reparsed_after_exec_handoff(tmp_path: Path) -> None:
     """Post-``--`` arguments must not be re-parsed as bootstrap flags on re-entry."""
 
     seen: list[list[str]] = []
@@ -1606,20 +1620,17 @@ def test_double_dash_args_are_not_reparsed_after_exec_handoff(
 
     spec = _spec(package_main=main)
     python = _fake_venv(tmp_path, spec)
-    execs = ExecRecorder()
+    first_host = FakeHost(current=(3, 11, 13), probe=record_probe)
 
     code = bootstrap(
         ["--", "--python=/evil/python", "--install-python"],
         tmp_path,
         spec,
-        exec_fn=execs,
-        run=RunRecorder(),
-        current=(3, 11, 13),
-        probe=record_probe,
+        _host=first_host,
     )
     assert code == 0
-    assert len(execs.calls) == 1
-    _path, argv, env = execs.calls[0]
+    assert len(first_host.execs.calls) == 1
+    _path, argv, env = first_host.execs.calls[0]
     assert argv == [
         str(python),
         str(tmp_path / "first_run.py"),
@@ -1628,26 +1639,45 @@ def test_double_dash_args_are_not_reparsed_after_exec_handoff(
     ]
     assert env[core._HANDOFF_ENV_VAR] == spec.env_var
 
-    # Simulate re-entering bootstrap() in the exec'd child process.
-    monkeypatch.setenv(spec.env_var, env[spec.env_var])
-    monkeypatch.setenv(core._HANDOFF_ENV_VAR, env[core._HANDOFF_ENV_VAR])
+    # Simulate re-entering bootstrap() in the exec'd child process via an isolated FakeHost.
     probed.clear()
-    reentry_execs = ExecRecorder()
+    reentry_host = FakeHost(env=env, current=(3, 15, 2), probe=record_probe)
 
-    reentry_code = bootstrap(
-        argv[2:],
-        tmp_path,
-        spec,
-        exec_fn=reentry_execs,
-        run=RunRecorder(),
-        current=(3, 15, 2),
-        probe=record_probe,
-    )
+    reentry_code = bootstrap(argv[2:], tmp_path, spec, _host=reentry_host)
     assert reentry_code == 0
     assert probed == []
-    assert reentry_execs.calls == []
+    assert reentry_host.execs.calls == []
     assert seen == [["--python=/evil/python", "--install-python"]]
-    assert core._HANDOFF_ENV_VAR not in os.environ
+    assert core._HANDOFF_ENV_VAR not in reentry_host.env
+
+
+def test_provision_direct_caller_gets_complete_diagnostics_and_uv_tip(tmp_path: Path) -> None:
+    """Direct ``provision()`` callers receive ``installed=False`` and the old-uv tip."""
+
+    host = FakeHost(run=UvVersionRunner("0.11.27"), probe=lambda _exe: None)
+
+    result = provision(tmp_path, _spec(), _host=host)
+
+    assert result["ok"] is False
+    assert result["installed"] is False
+    assert result["reason"] == "provision_failed"
+    assert "0.11.27" in result["tip"]
+    assert "uv self update" in result["tip"]
+
+
+def test_bootstrap_selects_windows_venv_layout_through_host_seam(tmp_path: Path) -> None:
+    """Cross-platform venv layout works through the Host seam without patching ``os``."""
+
+    spec = _spec()
+    win_python = tmp_path / ".venv" / "Scripts" / "python.exe"
+    win_python.parent.mkdir(parents=True)
+    win_python.write_text("", encoding="utf-8")
+    host = FakeHost(is_windows=True, current=(3, 11, 13), probe=lambda _exe: (3, 15, 2))
+
+    code = bootstrap([], tmp_path, spec, _host=host)
+
+    assert code == 0
+    assert host.execs.calls[0][0] == str(win_python)
 
 
 def test_double_dash_args_survive_real_exec_handoff_without_hijack(tmp_path: Path) -> None:

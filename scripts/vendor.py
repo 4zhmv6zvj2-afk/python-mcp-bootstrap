@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -53,25 +54,56 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+@dataclass(frozen=True, slots=True)
+class SourceSnapshot:
+    """Single-read immutable capture of the vendored core and its manifest metadata."""
+
+    data: bytes
+    sha256: str
+    version: str
+    tag: str
+    commit: str
+    source: str
+
+    @classmethod
+    def load(
+        cls,
+        source_root: Path = ROOT,
+        *,
+        tag: str | None = None,
+        source: str = SOURCE,
+    ) -> SourceSnapshot:
+        root = Path(source_root)
+        core_path = root / "src" / "python_mcp_bootstrap" / "core.py"
+        data = core_path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        version = package_version(root)
+        return cls(
+            data=data,
+            sha256=digest,
+            version=version,
+            tag=tag or f"v{version}",
+            commit=git_commit(root),
+            source=source,
+        )
+
+    def manifest(self, file_name: str) -> dict[str, str]:
+        return {
+            "name": NAME,
+            "version": self.version,
+            "tag": self.tag,
+            "commit": self.commit,
+            "source": self.source,
+            "file": file_name,
+            "sha256": self.sha256,
+        }
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_bytes(data)
     os.replace(temporary, path)
-
-
-def _manifest(
-    version: str, tag: str, commit: str, source: str, file_name: str, digest: str
-) -> dict[str, str]:
-    return {
-        "name": NAME,
-        "version": version,
-        "tag": tag,
-        "commit": commit,
-        "source": source,
-        "file": file_name,
-        "sha256": digest,
-    }
 
 
 def _check_existing(
@@ -114,6 +146,7 @@ def vendor(
     tag: str | None = None,
     source: str = SOURCE,
     check: bool = False,
+    source_root: Path = ROOT,
 ) -> dict[str, Any]:
     """Copy the core to ``target/dest`` and write ``VENDOR.json``.
 
@@ -134,15 +167,12 @@ def vendor(
     if dest_path.name == MANIFEST_NAME:
         raise ValueError("dest must not be the manifest file")
 
-    version = package_version()
-    tag = tag or f"v{version}"
-    commit = git_commit()
-    source_digest = sha256(CORE)
-    expected = _manifest(version, tag, commit, source, dest_path.name, source_digest)
+    snapshot = SourceSnapshot.load(source_root, tag=tag, source=source)
+    expected = snapshot.manifest(dest_path.name)
     manifest_path = dest_path.with_name(MANIFEST_NAME)
 
     if check:
-        errors = _check_existing(dest_path, manifest_path, expected, source_digest)
+        errors = _check_existing(dest_path, manifest_path, expected, snapshot.sha256)
         return {
             "ok": not errors,
             "check": True,
@@ -154,8 +184,8 @@ def vendor(
     if target.exists() and not target.is_dir():
         raise NotADirectoryError(str(target))
     target.mkdir(parents=True, exist_ok=True)
-    changed = not dest_path.is_file() or dest_path.read_bytes() != CORE.read_bytes()
-    _atomic_write(dest_path, CORE.read_bytes())
+    changed = not dest_path.is_file() or dest_path.read_bytes() != snapshot.data
+    _atomic_write(dest_path, snapshot.data)
     _atomic_write(
         manifest_path,
         (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode("utf-8"),

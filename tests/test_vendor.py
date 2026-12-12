@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
-from scripts.vendor import MANIFEST_NAME, git_commit, main, package_version, sha256, vendor
+from scripts.vendor import MANIFEST_NAME, main, sha256, vendor
 
 from python_mcp_bootstrap import __version__
 
 
 def _dest() -> str:
     return "src/example/_vendor/python_mcp_bootstrap.py"
+
+
+def _synthetic_source(root: Path, *, version: str = "1.2.3", body: str = "PIN = '3.15'\n") -> Path:
+    package = root / "src" / "python_mcp_bootstrap"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    (package / "core.py").write_text(body, encoding="utf-8")
+    return root
 
 
 def test_vendor_writes_core_and_manifest(tmp_path: Path) -> None:
@@ -30,9 +40,48 @@ def test_vendor_writes_core_and_manifest(tmp_path: Path) -> None:
     assert manifest["sha256"] == sha256(dest)
     assert manifest["tag"] == f"v{__version__}"
     assert manifest["source"].startswith("https://github.com/")
-    # git_commit() is the same oracle vendor() uses: the real commit in a
-    # checkout, "unknown" in an unpacked source archive.
-    assert manifest["commit"] == git_commit()
+
+
+def test_vendor_uses_unknown_commit_outside_git_and_real_commit_inside_git(tmp_path: Path) -> None:
+    source = _synthetic_source(tmp_path / "src-repo", version="2.0.0", body="VALUE = 1\n")
+    target = tmp_path / "consumer"
+
+    # Outside a Git checkout, commit records "unknown".
+    result = vendor(target, _dest(), source_root=source)
+    assert result["ok"] is True
+    assert result["data"]["version"] == "2.0.0"
+    assert result["data"]["tag"] == "v2.0.0"
+    assert result["data"]["commit"] == "unknown"
+    assert result["data"]["sha256"] == hashlib.sha256(b"VALUE = 1\n").hexdigest()
+    assert vendor(target, _dest(), check=True, source_root=source)["ok"] is True
+
+    # Inside a real Git checkout, commit records HEAD.
+    subprocess.run(["git", "init", "-q", str(source)], check=True)
+    subprocess.run(["git", "-C", str(source), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(source), "config", "user.name", "T"], check=True)
+    subprocess.run(["git", "-C", str(source), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(source), "-c", "commit.gpgsign=false", "commit", "-qm", "init"],
+        check=True,
+    )
+    expected_commit = subprocess.run(
+        ["git", "-C", str(source), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    git_result = vendor(target, _dest(), source_root=source)
+    assert git_result["data"]["commit"] == expected_commit
+    assert vendor(target, _dest(), check=True, source_root=source)["ok"] is True
+
+
+def test_vendor_requires_a_version_literal_in_source(tmp_path: Path) -> None:
+    source = _synthetic_source(tmp_path / "bad-source")
+    (source / "src" / "python_mcp_bootstrap" / "__init__.py").write_text("", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="no __version__"):
+        vendor(tmp_path / "consumer", _dest(), source_root=source)
 
 
 def test_vendor_check_passes_then_detects_an_edit(tmp_path: Path) -> None:
@@ -61,6 +110,8 @@ def test_vendor_check_detects_manifest_drift(tmp_path: Path) -> None:
 
 
 def test_vendor_rejects_a_path_outside_the_target(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="empty"):
+        vendor(tmp_path, "   ")
     with pytest.raises(ValueError, match="inside"):
         vendor(tmp_path, "../outside.py")
     with pytest.raises(ValueError, match="inside"):
@@ -82,14 +133,6 @@ def test_vendor_cli_reports_json(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert code == 0
     assert payload["ok"] is True
     assert payload["check"] is False
-
-
-def test_package_version_requires_a_version_literal(tmp_path: Path) -> None:
-    init = tmp_path / "src" / "python_mcp_bootstrap" / "__init__.py"
-    init.parent.mkdir(parents=True)
-    init.write_text("", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="no __version__"):
-        package_version(tmp_path)
 
 
 def test_check_detects_a_missing_vendored_file(tmp_path: Path) -> None:

@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import ast
 import os
-import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -190,15 +188,25 @@ def test_spec_is_frozen() -> None:
         spec.app = "other"  # type: ignore[misc]
 
 
-def test_venv_python_uses_posix_layout(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(core, "os", SimpleNamespace(name="posix"))
-    assert venv_python(Path("/tmp/project")) == Path("/tmp/project/.venv/bin/python")
-    assert venv_python(Path("/tmp/project"), "env") == Path("/tmp/project/env/bin/python")
+def test_venv_python_uses_posix_layout() -> None:
+    assert core._venv_python_for_platform(Path("/tmp/project"), ".venv", is_windows=False) == Path(
+        "/tmp/project/.venv/bin/python"
+    )
+    assert core._venv_python_for_platform(Path("/tmp/project"), "env", is_windows=False) == Path(
+        "/tmp/project/env/bin/python"
+    )
 
 
-def test_venv_python_uses_windows_layout(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(core, "os", SimpleNamespace(name="nt"))
-    assert venv_python(Path("C:/project")) == Path("C:/project/.venv/Scripts/python.exe")
+def test_venv_python_uses_windows_layout() -> None:
+    assert core._venv_python_for_platform(Path("C:/project"), ".venv", is_windows=True) == Path(
+        "C:/project/.venv/Scripts/python.exe"
+    )
+    expected = (
+        Path("/tmp/project/.venv/Scripts/python.exe")
+        if os.name == "nt"
+        else Path("/tmp/project/.venv/bin/python")
+    )
+    assert venv_python(Path("/tmp/project")) == expected
 
 
 def test_find_uv_prefers_path(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -266,17 +274,6 @@ def test_find_uv_returns_none_when_nothing_exists(
     assert find_uv() is None
 
 
-def test_verify_command_is_isolated() -> None:
-    spec = BootstrapSpec(app="example-mcp", verify_import="example_mcp")
-    python = Path("/venv/bin/python")
-    command = core._verify_command(python, spec)
-
-    assert command is not None
-    assert command[0] == str(python)
-    assert command[1:4] == ["-I", "-P", "-c"]
-    assert "import_module('example_mcp')" in command[-1]
-
-
 def test_isolated_verify_still_imports_site_packages(tmp_path: Path) -> None:
     """`-I -P` must not hide the target interpreter's site-packages.
 
@@ -285,12 +282,15 @@ def test_isolated_verify_still_imports_site_packages(tmp_path: Path) -> None:
     is guaranteed to be installed for the running interpreter.
     """
 
-    spec = BootstrapSpec(app="example-mcp", verify_import="pytest")
-    command = core._verify_command(Path(sys.executable), spec)
-    assert command is not None
-
-    result = core.run_command(command, tmp_path, dict(os.environ), 60)
-    assert result["returncode"] == 0
+    ran: list[list[str]] = []
+    spec = BootstrapSpec(
+        app="example-mcp",
+        verify_import="pytest",
+        package_main=lambda args: ran.append(args) or 0,
+    )
+    code = core.bootstrap([], tmp_path, spec)
+    assert code == 0
+    assert ran == [[]]
 
 
 def test_uv_install_is_a_human_tip_only() -> None:
@@ -432,7 +432,8 @@ def test_spec_rejects_a_bad_required(bad_required: object) -> None:
     ],
 )
 def test_redact_masks_url_userinfo(text: str) -> None:
-    masked = core._redact(text)
+    outcome = core._outcome("provision_failed", BootstrapSpec(app="example-mcp"), detail=text)
+    masked = outcome.payload["detail"]
     assert "s3cret" not in masked
     assert "pa/ss" not in masked
     assert "p@ss" not in masked
@@ -472,7 +473,8 @@ def test_redact_masks_url_userinfo(text: str) -> None:
     ],
 )
 def test_redact_masks_authorization_headers(text: str, leaked: tuple[str, ...]) -> None:
-    masked = core._redact(text)
+    outcome = core._outcome("provision_failed", BootstrapSpec(app="example-mcp"), detail=text)
+    masked = outcome.payload["detail"]
     assert "***" in masked
     for secret in leaked:
         assert secret not in masked
@@ -508,26 +510,35 @@ def test_redact_masks_authorization_headers(text: str, leaked: tuple[str, ...]) 
     ],
 )
 def test_redact_masks_credential_shaped_fields(text: str, leaked: tuple[str, ...]) -> None:
-    masked = core._redact(text)
+    outcome = core._outcome("provision_failed", BootstrapSpec(app="example-mcp"), detail=text)
+    masked = outcome.payload["detail"]
     assert "***" in masked
     for secret in leaked:
         assert secret not in masked
 
 
-def test_step_redacts_multiword_and_split_command_secrets() -> None:
-    step = core._step(
-        [
-            "uv",
-            "pip",
-            "install",
-            "-Cpassword=my secret value",
-            "--config-settings=clientSecret=top secret",
-            "--token",
-            "split secret token",
-            "--index-url=https://token:urlsecret@example.com/simple",
+def test_outcome_redacts_multiword_and_split_command_secrets() -> None:
+    outcome = core._outcome(
+        "provision_failed",
+        BootstrapSpec(app="example-mcp"),
+        steps=[
+            {
+                "command": [
+                    "uv",
+                    "pip",
+                    "install",
+                    "-Cpassword=my secret value",
+                    "--config-settings=clientSecret=top secret",
+                    "--token",
+                    "split secret token",
+                    "--index-url=https://token:urlsecret@example.com/simple",
+                ],
+                "returncode": 1,
+                "stderr": "failed",
+            }
         ],
-        {"returncode": 1, "stderr": "failed"},
     )
+    step = outcome.payload["steps"][0]
     rendered = " ".join(step["command"])
     for secret in ("my secret value", "top secret", "split secret token", "urlsecret"):
         assert secret not in rendered

@@ -7,7 +7,7 @@ import json
 import sys
 
 from . import __version__
-from .core import PIN, REQUIRED, find_uv, required_text
+from .core import PIN, REQUIRED, find_uv, floor_text
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     payload = {
         "ok": True,
         "version": __version__,
-        "required": f">={required_text(REQUIRED)}",
+        "required": f">={floor_text(REQUIRED)}",
         "pin": PIN,
         "uv": find_uv(),
     }
