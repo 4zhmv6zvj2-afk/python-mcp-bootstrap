@@ -28,4 +28,8 @@ patch numbers in `PIN` or `.python-version`.
 
 Consumers vendor `python-mcp-bootstrap` `core.py` with `VENDOR.json` (`name`,
 `version`, `tag`, `commit`, `source`, `file`, `sha256`). No local patches.
-Update via the bootstrap's `scripts/vendor.py` at a released tag.
+Update via the bootstrap's `scripts/vendor.py` at a released tag. The
+vendored `core.py` itself stays compatible with Python 3.9+ at import and
+runtime so consumer entry points running on older system interpreters can
+report `python_too_old` and provision the pinned `3.15` runtime via
+`--install-python`.

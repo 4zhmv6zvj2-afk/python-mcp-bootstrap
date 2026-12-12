@@ -65,8 +65,10 @@ the build; a change that fixes a bug should include a regression test.
 ## Rules
 
 - `src/python_mcp_bootstrap/core.py` stays stdlib-only.
-- `core.py` must remain importable and runnable on Python 3.12, the floor; CI
-  runs the suite on the 3.12–3.15 lines.
+- `core.py` must remain importable and runnable on Python 3.9+ so it can
+  detect older interpreters and provision the pinned Python (`3.15` by default)
+  via `--install-python`; CI runs the suite on the 3.12–3.15 lines and
+  smoke-tests the vendored core on Python 3.9.
 - Never import `mcp` from the bootstrap path.
 - Never add an install, download, or provisioning subprocess before explicit
   consent. Version probes and the isolated import check may run before consent.

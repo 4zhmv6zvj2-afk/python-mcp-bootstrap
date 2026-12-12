@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.3.4 — 2026-12-13
+
+Python 3.9+ import and runtime compatibility for the vendored bootstrap core so consumer wrappers running on older system interpreters cleanly report `python_too_old` and support `--install-python`.
+
+### Fixed
+
+- Made `src/python_mcp_bootstrap/core.py` (vendored as `python_mcp_bootstrap.py`)
+  importable and runnable on Python 3.9+ while keeping the module stdlib-only,
+  single-file, and compliant with `ruff` `UP` rules targeting `py312`:
+  - String-quoted the union return types in `Probe` and `Exec` so module-level
+    type aliases no longer evaluate PEP 604 `|` unions at import time on
+    Python 3.9.
+  - Dropped `slots=True` from `@dataclass(frozen=True)` on `BootstrapSpec`,
+    `_Outcome`, `_VenvState`, and `_ParsedArgs`.
+- Kept `REQUIRED = (3, 12, 0)`, `PIN = "3.15"`, JSON report payloads, and exit
+  codes unchanged.
+
+### Added
+
+- Added `test_core_stays_parseable_on_python_39` in `tests/test_core.py` and
+  `test_vendored_example_runs_on_real_python_39` in `tests/test_examples.py`
+  to exercise real Python 3.9 `python_too_old` reporting and `--install-python`
+  provisioning into a Python 3.12+ `.venv`.
+- Added the `py39-smoke` CI job in `.github/workflows/ci.yml` to test the
+  vendored example wrapper on real Python 3.9 against real `uv`.
+
+### Docs
+
+- Updated `core.py`, `README.md`, `CONTRIBUTING.md`, `docs/integration.md`, and
+  `docs/version-policy.md` to document that `core.py` stays Python 3.9+
+  compatible so pre-install wrappers can detect older interpreters and
+  provision the pinned Python (`3.15` by default).
+
 ## 0.3.3 — 2026-12-12
 
 Internal deepening of the bootstrap engine, release checker, and vendoring tooling, plus canonical local check runner and cross-platform test guardrails.

@@ -1,9 +1,11 @@
 """Core contract for the pre-install Python bootstrap.
 
-This module is deliberately stdlib-only and importable on Python 3.12.  The
-package metadata requires 3.12, and consumers copy this file into a first-run
-entry point that may execute before the application's dependencies exist.
-A consumer may raise ``BootstrapSpec.required`` to ask for a newer interpreter.
+This module is deliberately stdlib-only and importable on Python 3.9+.  The
+package metadata requires 3.12+, and consumers copy this file into a first-run
+entry point that may execute under an older system Python before the
+application's dependencies exist so it can report ``python_too_old`` and
+provision the pinned Python (``3.15`` by default) via ``--install-python``.
+A consumer may raise ``BootstrapSpec.required`` to ask for a newer floor.
 """
 
 from __future__ import annotations
@@ -23,8 +25,8 @@ from typing import Any, Protocol, cast
 Version = tuple[int, int, int]
 Main = Callable[[list[str]], int]
 Runner = Callable[[list[str], Path, dict[str, str], int], dict[str, Any]]
-Probe = Callable[[str], Version | None]
-Exec = Callable[[str, list[str], dict[str, str]], int | None]
+Probe = Callable[[str], "Version | None"]
+Exec = Callable[[str, list[str], dict[str, str]], "int | None"]
 
 REQUIRED: Version = (3, 12, 0)
 PIN = "3.15"
@@ -50,7 +52,7 @@ REPAIR_CARD = (
 )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class BootstrapSpec:
     """Application-specific settings for one bootstrap entry point."""
 
@@ -719,7 +721,7 @@ def _resolve_host(
     return base
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _Outcome:
     """Complete, credential-redacted result of a bootstrap or provisioning pass."""
 
@@ -731,7 +733,7 @@ class _Outcome:
         return self.code
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _VenvState:
     """Single-pass inspection of a project-local ``.venv``."""
 
@@ -740,7 +742,7 @@ class _VenvState:
     version: Version | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _ParsedArgs:
     cleaned: list[str]
     override: str | None
