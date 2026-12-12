@@ -60,6 +60,7 @@ class UvVersionRunner(RunRecorder):
     def __call__(
         self, command: list[str], cwd: Path, env: dict[str, str], timeout: int
     ) -> dict[str, Any]:
+        self.calls.append((list(command), cwd, dict(env), timeout))
         if command[1:] == ["--version"]:
             return {"returncode": 0, "stdout": f"uv {self.version}\n", "stderr": ""}
         return {"returncode": 1, "stdout": "", "stderr": "No download found"}
@@ -206,6 +207,51 @@ def test_recent_uv_failure_has_no_upgrade_tip(
     report = json.loads(capsys.readouterr().out)
     assert code == 5
     assert "tip" not in report
+
+
+@pytest.mark.parametrize("pin", ["3.12", "3.14"])
+def test_older_pin_skips_uv_probe_and_upgrade_tip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], pin: str
+) -> None:
+    runner = UvVersionRunner("0.11.27")
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        _spec(pin=pin),
+        run=runner,
+        current=(3, 11, 13),
+        probe=lambda _exe: None,
+        uv="/fake/uv",
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert code == 5
+    assert report["reason"] == "provision_failed"
+    assert "tip" not in report
+    assert not any(call[0][1:] == ["--version"] for call in runner.calls)
+
+
+@pytest.mark.parametrize("pin", ["3.15", "3.15.2"])
+def test_pin_at_or_above_default_emits_upgrade_tip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], pin: str
+) -> None:
+    runner = UvVersionRunner("0.11.27")
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        _spec(pin=pin),
+        run=runner,
+        current=(3, 11, 13),
+        probe=lambda _exe: None,
+        uv="/fake/uv",
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert code == 5
+    assert report["reason"] == "provision_failed"
+    assert "0.11.27" in report["tip"]
+    assert "uv self update" in report["tip"]
+    assert any(call[0][1:] == ["--version"] for call in runner.calls)
 
 
 def test_below_floor_without_consent_stops_before_any_subprocess(
