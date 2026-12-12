@@ -14,10 +14,9 @@
 
 ## Repos
 
-All Python repos: `grokbot-essay-writer`, `python-mcp-bootstrap`,
-`crypto-snapshot`, `wechat-reply`, and `1231FS-home`'s Python engine. Committed
-`.python-version` files and product provisioning `PIN` both name the `3.15`
-minor line.
+This policy applies to `python-mcp-bootstrap` and consumer repositories that
+vendor it. Committed `.python-version` files and `core.PIN` both name the
+`3.15` minor line.
 
 ## Bump rule
 

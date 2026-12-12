@@ -473,18 +473,26 @@ def test_check_reports_a_non_git_tree(tmp_path: Path) -> None:
 
 def test_check_reports_machine_specific_tracked_text(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    pattern = "/Vol" + "umes/" + "SSD " + "storage/project"
-    (tmp_path / "notes.txt").write_text(f"built in {pattern}\n", encoding="utf-8")
+    volume_path = "/Vol" + "umes/external/project"
+    home_path = "/Us" + "ers/alice/project"
+    (tmp_path / "notes.txt").write_text(
+        f"built in {volume_path}\ncloned in {home_path}\n",
+        encoding="utf-8",
+    )
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    (scripts / "release_check.py").write_text("/Vol" + "umes/ignored-here\n", encoding="utf-8")
+    (scripts / "release_check.py").write_text(
+        "/Vol" + "umes/ignored-here\n" + "/Us" + "ers/ignored-here\n",
+        encoding="utf-8",
+    )
     subprocess.run(
         ["git", "-C", str(tmp_path), "add", "notes.txt", "scripts/release_check.py"],
         check=True,
     )
     failures = check(tmp_path, allow_dirty=True)
     flagged = [failure for failure in failures if "machine-specific" in failure]
-    assert any("notes.txt" in failure for failure in flagged)
+    assert any("notes.txt" in failure and "/Vol" + "umes/" in failure for failure in flagged)
+    assert any("notes.txt" in failure and "/Us" + "ers/" in failure for failure in flagged)
     assert not any("scripts/release_check.py" in failure for failure in flagged)
 
 
@@ -535,9 +543,42 @@ def _release_tree(root: Path) -> None:
     (notes / "0.1.0.md").write_text("notes\n", encoding="utf-8")
     (root / "docs" / "integration.md").write_text("", encoding="utf-8")
     (root / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+    (root / "SECURITY.md").write_text(
+        "# Security policy\n\n| Version | Supported |\n|---|---|\n| 0.1.x | yes |\n",
+        encoding="utf-8",
+    )
     scripts = root / "scripts"
     scripts.mkdir()
     (scripts / "vendor.py").write_text("", encoding="utf-8")
+
+
+def test_check_requires_security_policy_for_current_minor_line(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    assert check(tmp_path, allow_dirty=True) == []
+
+    (tmp_path / "SECURITY.md").write_text(
+        "# Security policy\n\n| Version | Supported |\n|---|---|\n| 0.1.x | Yes |\n",
+        encoding="utf-8",
+    )
+    assert check(tmp_path, allow_dirty=True) == []
+
+    (tmp_path / "SECURITY.md").write_text(
+        "# Security policy\n\n| Version | Supported |\n|---|---|\n| 0.0.x | yes |\n",
+        encoding="utf-8",
+    )
+    stale_failures = check(tmp_path, allow_dirty=True)
+    assert any("SECURITY.md" in failure and "0.1.x" in failure for failure in stale_failures)
+
+    (tmp_path / "SECURITY.md").write_text(
+        "# Security policy\n\n| Version | Supported |\n|---|---|\n| 0.1.x | no |\n",
+        encoding="utf-8",
+    )
+    unsupported_failures = check(tmp_path, allow_dirty=True)
+    assert any("SECURITY.md" in failure and "0.1.x" in failure for failure in unsupported_failures)
+
+    (tmp_path / "SECURITY.md").unlink()
+    missing_failures = check(tmp_path, allow_dirty=True)
+    assert any("missing SECURITY.md" in failure for failure in missing_failures)
 
 
 def test_check_fails_when_pin_file_disagrees_with_core(tmp_path: Path) -> None:

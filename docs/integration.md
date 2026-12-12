@@ -73,9 +73,10 @@ the spec is built if they are absolute, Windows-rooted (including drive-relative
 `C:tmp`), contain `..`, or use a `file:` URL, including attached short values
 (`-t/tmp/x`) and `--flag=file:///...` forms. Venv- or system-redirecting flags
 (`--target`, `--prefix`, `--root`, `--python`, `--system`,
-`--break-system-packages`, and short forms) are rejected, and value-taking long
-flags must be passed as `--flag=VALUE` so they cannot swallow the `--python`
-that the bootstrap appends. Non-path flags such as `--index-url=https://...`
+`--break-system-packages`, and short forms) are rejected. Bootstrap places
+`--python <venv python>` before `install_args` and requires value-taking long
+flags to be passed as `--flag=VALUE` so they remain unambiguous during
+validation. Non-path flags such as `--index-url=https://...`
 pass through; credentials in reports are masked. The bootstrap passes the list
 to `uv pip install` directly and never uses a shell.
 

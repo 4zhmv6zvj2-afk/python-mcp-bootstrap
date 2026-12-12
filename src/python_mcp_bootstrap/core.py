@@ -982,13 +982,16 @@ def bootstrap(
         payload["installed"] = False
         code = 4 if provisioned.get("reason") == "needs_uv" else 5
         if provisioned.get("reason") == "provision_failed":
-            found_uv = uv or find_uv()
-            version = _uv_version(run, found_uv, root, dict(os.environ))
-            if version is not None and version < UV_MIN_FOR_PIN:
-                payload["tip"] = (
-                    f"installed uv reports {format_version(version)}, which may not resolve "
-                    "the pinned Python build. Run `uv self update`, or pass --python with an "
-                    "interpreter that is already installed."
-                )
+            pin_version = version_tuple(spec.pin)
+            default_pin = version_tuple(PIN)
+            if pin_version is not None and default_pin is not None and pin_version >= default_pin:
+                found_uv = uv or find_uv()
+                version = _uv_version(run, found_uv, root, dict(os.environ))
+                if version is not None and version < UV_MIN_FOR_PIN:
+                    payload["tip"] = (
+                        f"installed uv reports {format_version(version)}, which may not resolve "
+                        "the pinned Python build. Run `uv self update`, or pass --python with an "
+                        "interpreter that is already installed."
+                    )
         return _report(payload, code)
     return _exec(exec_fn, Path(str(provisioned["interpreter"])), root, spec, cleaned)
