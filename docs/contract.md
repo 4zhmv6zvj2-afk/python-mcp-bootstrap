@@ -17,7 +17,7 @@ arguments plus a `BootstrapSpec`:
 | `required` | Minimum final interpreter version | `(3, 12, 0)` |
 | `pin` | Plain final interpreter version (`X[.Y[.Z]]`) installed after consent; must be at or above `required` | `3.15` |
 | `install_args` | Arguments to `uv pip install`; path-like entries must not be absolute, Windows-rooted, or contain `..`, including attached short values (`-t/tmp/x`); `--target`, `--prefix`, `--root`, and `--python` (and short forms) are reserved | `("-e", ".")` |
-| `requirements` | Optional project-relative, hash-pinned requirement files. Each is installed with `uv pip install --require-hashes -r <file>` before the project install, which then runs with `--no-deps` | `()` |
+| `requirements` | Optional project-relative, hash-pinned requirement files. Validated for existence before moving `.venv` or starting any subprocess (returning `runtime_requirements_failed`, exit `5`, if missing), then installed with `uv pip install --require-hashes -r <file>` before the project install, which then runs with `--no-deps` | `()` |
 | `build_requirements` | Optional project-relative, hash-pinned PEP 517 build requirement files. Validated for existence before provisioning, installed with `uv pip install --require-hashes -r <file>` before runtime `requirements`, and causes the project install to run with `--no-build-isolation` and `--no-deps` | `()` |
 | `verify_import` | Module imported, in isolated mode, to verify the install; must be dotted identifiers and must not contain Python keywords | `None` |
 | `card` | Consent text returned when a download would be needed; must be non-empty, and the default names `spec.pin` | built-in card |
@@ -81,9 +81,11 @@ After explicit consent, `provision()` runs in this order:
    - interpreter too old or a non-venv `.venv` directory — move it aside to
      `.venv.previous[-N]` (never deleted); a lock or OS error returns
      `venv_locked` (exit `5`).
-3. When `build_requirements` is non-empty, verify every listed file exists
-   inside the project before moving `.venv` or starting any subprocess; a missing
-   file returns `build_requirements_failed` (exit `5`).
+3. When `build_requirements` or `requirements` is non-empty, verify every listed
+   file exists inside the project before moving `.venv` or starting any
+   subprocess; a missing `build_requirements` file returns
+   `build_requirements_failed` (exit `5`), and a missing `requirements` file
+   returns `runtime_requirements_failed` (exit `5`).
 4. When the venv must be (re)built, run `uv python install <pin>` and then
    `uv venv .venv --python <pin>` (without `--seed`, so unpinned/unhashed
    `pip` is not downloaded from PyPI), with `UV_PYTHON_INSTALL_DIR` set to

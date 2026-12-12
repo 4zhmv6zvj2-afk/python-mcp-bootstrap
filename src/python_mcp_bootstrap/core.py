@@ -644,6 +644,16 @@ def provision(
                 steps=steps,
             )
 
+    if spec.requirements:
+        missing = [req for req in spec.requirements if not (root / req).is_file()]
+        if missing:
+            return _failed(
+                "runtime_requirements_failed",
+                spec,
+                detail=f"missing runtime requirements file(s): {', '.join(missing)}",
+                steps=steps,
+            )
+
     if need_venv and venv_path.exists():
         try:
             _move_aside(venv_path)

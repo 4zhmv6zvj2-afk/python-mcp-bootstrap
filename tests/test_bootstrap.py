@@ -1234,6 +1234,7 @@ def test_floor_is_312_and_accepts_a_312_interpreter(tmp_path: Path) -> None:
 
 
 def test_requirements_are_installed_before_the_project_with_no_deps(tmp_path: Path) -> None:
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
     spec = _spec(requirements=("requirements-runtime.txt",))
     runner = RunRecorder()
 
@@ -1261,6 +1262,7 @@ def test_requirements_are_installed_before_the_project_with_no_deps(tmp_path: Pa
 def test_runtime_requirements_failure_stops_before_the_project_install(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
     spec = _spec(requirements=("requirements-runtime.txt",))
     runner = RunRecorder(failures={"--require-hashes"})
 
@@ -1302,6 +1304,7 @@ def test_empty_requirements_keep_the_single_phase_install(tmp_path: Path) -> Non
 
 
 def test_requirements_run_on_the_repair_path(tmp_path: Path) -> None:
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
     spec = _spec(requirements=("requirements-runtime.txt",))
     _fake_venv(tmp_path, spec)
     runner = ScriptedRunner([1, 0, 0, 0])
@@ -1327,6 +1330,7 @@ def test_build_requirements_installed_before_runtime_and_project_with_no_build_i
     tmp_path: Path,
 ) -> None:
     (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
     spec = _spec(
         build_requirements=("requirements-build.txt",),
         requirements=("requirements-runtime.txt",),
@@ -1426,10 +1430,40 @@ def test_missing_build_requirements_file_stops_before_any_subprocess(
     assert runner.calls == []
 
 
+def test_missing_runtime_requirements_file_stops_before_moving_venv_or_subprocesses(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = _spec(requirements=("requirements-runtime.txt",))
+    _fake_venv(tmp_path, spec)
+    execs = ExecRecorder()
+    runner = RunRecorder()
+
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        spec,
+        exec_fn=execs,
+        run=runner,
+        uv="/fake/uv",
+        current=(3, 11, 13),
+        probe=lambda _exe: (3, 9, 6),
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert code == 5
+    assert report["reason"] == "runtime_requirements_failed"
+    assert "requirements-runtime.txt" in report["detail"]
+    assert (tmp_path / ".venv").is_dir()
+    assert not (tmp_path / ".venv.previous").exists()
+    assert runner.calls == []
+    assert execs.calls == []
+
+
 def test_build_requirements_failure_stops_before_runtime_and_project(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
     spec = _spec(
         build_requirements=("requirements-build.txt",),
         requirements=("requirements-runtime.txt",),
@@ -1457,6 +1491,8 @@ def test_build_requirements_failure_stops_before_runtime_and_project(
 def test_backwards_compat_build_requirements_in_requirements_and_install_args(
     tmp_path: Path,
 ) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
     spec = _spec(
         requirements=("requirements-build.txt", "requirements-runtime.txt"),
         install_args=("--no-build-isolation", "-e", "."),
@@ -1482,6 +1518,7 @@ def test_backwards_compat_build_requirements_in_requirements_and_install_args(
 
 def test_build_requirements_run_on_the_repair_path(tmp_path: Path) -> None:
     (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
     spec = _spec(
         build_requirements=("requirements-build.txt",),
         requirements=("requirements-runtime.txt",),
