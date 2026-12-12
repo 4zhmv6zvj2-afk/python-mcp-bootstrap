@@ -159,10 +159,14 @@ def _spec(**overrides: Any) -> BootstrapSpec:
     return BootstrapSpec(**values)
 
 
-def _fake_venv(root: Path, spec: BootstrapSpec) -> Path:
-    python = venv_python(root, spec.venv_dir)
+def _fake_venv(root: Path, spec: BootstrapSpec, *, host: FakeHost | None = None) -> Path:
+    python = (
+        host.venv_python(root, spec.venv_dir)
+        if host is not None
+        else venv_python(root, spec.venv_dir)
+    )
     python.parent.mkdir(parents=True)
-    python.write_text("#!/bin/sh\n", encoding="utf-8")
+    python.write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
     return python
 
 
@@ -1711,3 +1715,20 @@ def test_double_dash_args_survive_real_exec_handoff_without_hijack(tmp_path: Pat
     assert completed.returncode == 7
     assert report["reason"] == "missing_continuation"
     assert int(counter.read_text(encoding="utf-8")) == 2
+
+
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_fake_venv_and_fake_host_stay_aligned_across_platforms(
+    tmp_path: Path, is_windows: bool
+) -> None:
+    """Both POSIX and Windows venv layouts must resolve cleanly through FakeHost."""
+
+    spec = _spec()
+    host = FakeHost(is_windows=is_windows, current=(3, 11, 13), probe=lambda _exe: (3, 15, 2))
+    expected_python = _fake_venv(tmp_path, spec, host=host)
+
+    code = bootstrap([], tmp_path, spec, _host=host)
+
+    assert code == 0
+    assert host.execs.calls[0][0] == str(expected_python)
+    assert FakeHost().is_windows is (os.name == "nt")

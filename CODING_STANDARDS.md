@@ -1,0 +1,26 @@
+# Coding Standards
+
+Judgement-call standards enforced during code review. Mechanical checks (formatting, linting, strict typing, stdlib-only core, no `shell=True`, coverage floor, release invariants) run via `python scripts/check.py`.
+
+## Single-file vendorable core
+
+Keep runtime bootstrap logic self-contained in `src/python_mcp_bootstrap/core.py` so downstream consumers vendor a single file cleanly. Keep MCP server behavior and consumer-specific install steps in consumer repositories.
+
+## Seam-level testing
+
+Exercise behavior through public entry points and deepened seams (`FakeHost`, `ReleaseStore`, `SourceSnapshot`) rather than monkeypatching private helpers. Add a new seam only when a second real adapter (such as an in-memory test double alongside production I/O) earns it.
+
+## Cross-platform test fixtures
+
+Build fixtures so POSIX and Windows runs stay aligned:
+- Resolve fake `.venv` paths through the same host platform (`host.venv_python(...)` or `os.name == "nt"`).
+- Normalize symlink/path assertions where Windows adds extended-length (`\\?\`) prefixes.
+- Write byte-exact fixtures with `write_bytes()` or explicit `newline="\n"`.
+
+## Domain vocabulary alignment
+
+Use the canonical terms in [GLOSSARY.md](GLOSSARY.md) consistently across symbol names, docstrings, report payloads, and documentation.
+
+## Contract and threat-model alignment
+
+Changes to exit codes, JSON report shapes, consent gates, subprocess invocation, or credential redaction land in the same PR as matching updates to [docs/contract.md](docs/contract.md) and [THREAT-MODEL.md](THREAT-MODEL.md).
