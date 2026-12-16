@@ -1983,3 +1983,34 @@ def test_no_consent_never_downloads_uv(tmp_path: Path) -> None:
     code = bootstrap([], tmp_path, _spec(), _host=host)
     assert code == 3
     assert host.reports[0]["reason"] == "python_too_old"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell probe scripts")
+def test_real_host_probe_and_verify_handles_noisy_stdout_and_legacy_python(tmp_path: Path) -> None:
+    spec = _spec(verify_import="example_mcp")
+    real_host = core._RealHost()
+
+    # 1. Noisy import prints >2KB after version line -> still succeeds via -V fallback.
+    noisy_py = tmp_path / "noisy_python"
+    noisy_py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-V" ]; then echo "Python 3.15.2"; exit 0; fi\n'
+        'echo "3.15.2"\n'
+        'printf "%0.sbanner " $(seq 1 400)\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    noisy_py.chmod(0o755)
+    assert real_host.probe_and_verify(noisy_py, spec, tmp_path, {}) == ((3, 15, 2), True)
+
+    # 2. Legacy Python rejecting -P -> falls back to -V and reports old version.
+    legacy_py = tmp_path / "legacy_python"
+    legacy_py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-V" ]; then echo "Python 3.10.14"; exit 0; fi\n'
+        'echo "Unknown option: -P" >&2\n'
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    legacy_py.chmod(0o755)
+    assert real_host.probe_and_verify(legacy_py, spec, tmp_path, {}) == ((3, 10, 14), False)

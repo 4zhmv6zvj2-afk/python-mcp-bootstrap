@@ -662,3 +662,106 @@ def test_bootstrap_ps1_syntax_and_behavior_when_powershell_available(tmp_path: P
     # Existing .venv\Scripts\python.exe is only executable natively on Windows.
     if os.name == "nt":
         assert re.search(r"bootstrap\.ps1", ps_copy.name) is not None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+@pytest.mark.parametrize(
+    ("raw_version", "expected_rc", "expected_found"),
+    [
+        ("  Python 3.15.2\r\n", 0, None),
+        ("3.12\r\n", 0, None),
+        ("3.15.2.post1", 0, None),
+        ("3.15.2+local", 0, None),
+        ("3.15.0rc1", 3, None),
+        ("3.15.0a1", 3, None),
+        ("3.15.0dev0", 3, None),
+        ("3.15.", 3, None),
+        ("3.10.9", 3, "3.10.9"),
+    ],
+)
+def test_bootstrap_sh_parse_final_version_edge_cases(
+    tmp_path: Path,
+    raw_version: str,
+    expected_rc: int,
+    expected_found: str | None,
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+    py_stub = tmp_path / "fake_python"
+    py_stub.parent.mkdir(parents=True, exist_ok=True)
+    py_stub.write_bytes(
+        b'#!/bin/sh\nif [ "$1" = "-c" ]; then printf \'%s\' \''
+        + raw_version.encode("ascii")
+        + b"'; exit 0; fi\nexit 0\n"
+    )
+    py_stub.chmod(0o755)
+    res = _run_sh(
+        script,
+        ["--python", str(py_stub)],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+    )
+    assert res.returncode == expected_rc, res.stderr
+    if expected_rc == 3:
+        assert json.loads(res.stdout)["found"] == expected_found
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_defers_xcode_select_and_deduplicates_discovery(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    venv_py = project / ".venv" / "bin" / "python"
+    _write_exec(
+        venv_py,
+        '#!/bin/sh\nif [ "$1" = "-c" ]; then echo "3.15.2"; exit 0; fi\necho OK\n',
+    )
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+    xcode_log = tmp_path / "xcode.log"
+    _write_exec(
+        tool_bin / "uname",
+        '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Darwin; else echo arm64; fi\n',
+    )
+    _write_exec(
+        tool_bin / "xcode-select",
+        f"#!/bin/sh\necho called >> '{xcode_log}'\nexit 1\n",
+    )
+
+    res = _run_sh(script, [], tool_bin=tool_bin, home=tmp_path / "home")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "OK"
+    assert not xcode_log.exists()
+
+    # Without .venv, duplicate PATH entries must probe uv and python3 only once.
+    venv_py.unlink()
+    uv_log = tmp_path / "uv.log"
+    py_log = tmp_path / "py.log"
+    _write_exec(
+        tool_bin / "uv",
+        f"#!/bin/sh\n"
+        f'if [ "$1" = "--version" ]; then echo uv >> \'{uv_log}\'; echo "uv 0.13.7"; exit 0; fi\n'
+        "exit 1\n",
+    )
+    dup_py_dir = tmp_path / "dup_py"
+    _write_exec(
+        dup_py_dir / "python3",
+        f"#!/bin/sh\necho py >> '{py_log}'\n"
+        'if [ "$1" = "-c" ]; then echo "3.10.0"; exit 0; fi\n'
+        "exit 1\n",
+    )
+    dup_path = os.pathsep.join([str(tool_bin), str(tool_bin), str(dup_py_dir), str(dup_py_dir)])
+    res2 = _run_sh(
+        script,
+        [],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+        extra_env={
+            "PATH": dup_path,
+            "MCP_BOOTSTRAP_FIXED_PYTHONS": f"{dup_py_dir / 'python3'} {dup_py_dir / 'python3'}",
+        },
+    )
+    assert res2.returncode == 3, res2.stderr
+    assert json.loads(res2.stdout)["found"] == "3.10.0"
+    assert len(uv_log.read_text(encoding="utf-8").splitlines()) == 1
+    assert len(py_log.read_text(encoding="utf-8").splitlines()) == 1

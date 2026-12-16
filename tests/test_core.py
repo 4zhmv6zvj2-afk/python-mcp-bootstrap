@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import io
 import os
+import subprocess
 import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
@@ -656,3 +657,45 @@ def test_core_never_uses_a_shell_or_the_curl_tip() -> None:
     assert "shell=True" not in source
     assert "os.system" not in source
     assert "curl" not in source.casefold()
+
+
+def test_core_defers_heavy_stdlib_imports_until_needed() -> None:
+    src_dir = str(Path(core.__file__).resolve().parents[1])
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {src_dir!r})\n"
+        "import python_mcp_bootstrap.core as c\n"
+        "spec = c.BootstrapSpec(app='demo', env_var='DEMO_PY', pin='3.15', install_args=('-e', '.'))\n"
+        "assert c.version_tuple('Python 3.15.2') == (3, 15, 2)\n"
+        "deferred = ('urllib.request', 'subprocess', 'json', 'tarfile', 'zipfile', 'shutil', 'platform', 'hashlib', 'hmac')\n"
+        "loaded = [m for m in deferred if m in sys.modules]\n"
+        "assert not loaded, f'eagerly loaded: {loaded}'\n"
+        "assert callable(c.urllib.request.urlopen)\n"
+        "assert callable(c.shutil.which)\n"
+        "assert callable(c.platform.machine)\n"
+        "assert callable(c.subprocess.run)\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "İ" * 30 + " token=supersecret123",
+        "İ" * 30 + " Authorization: Bearer topsecret_token_99",
+        "İ" * 30 + " https://user:urlpw@example.com/simple",
+    ],
+)
+def test_redact_handles_case_expanding_unicode_prefixes(text: str) -> None:
+    masked = core._redact(text)
+    assert "***" in masked
+    for secret in ("supersecret123", "topsecret_token_99", "urlpw"):
+        assert secret not in masked
+
+
+@pytest.mark.parametrize("raw", ["3.15.2+local\nfoo", "3.15.", ".3", "3..5"])
+def test_version_tuple_rejects_malformed_and_multiline_suffixes(raw: str) -> None:
+    assert version_tuple(raw) is None

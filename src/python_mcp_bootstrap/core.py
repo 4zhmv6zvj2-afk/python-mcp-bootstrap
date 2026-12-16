@@ -10,26 +10,60 @@ A consumer may raise ``BootstrapSpec.required`` to ask for a newer floor.
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import io
-import json
 import keyword
 import os
-import platform
 import re
-import shutil
-import subprocess
 import sys
-import tarfile
-import urllib.error
-import urllib.parse
-import urllib.request
-import zipfile
 from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import IO, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
+
+if TYPE_CHECKING:
+    import tarfile
+    import zipfile
+    from typing import IO
+
+_LAZY_STDLIB = frozenset(
+    {
+        "hashlib",
+        "hmac",
+        "json",
+        "platform",
+        "shutil",
+        "subprocess",
+        "tarfile",
+        "zipfile",
+    }
+)
+
+
+def _lazy(name: str) -> Any:
+    """Import a stdlib module on first use and cache it in module globals."""
+
+    cached = globals().get(name)
+    if cached is not None:
+        return cached
+    if name == "urllib":
+        # Populate urllib.error/parse/request together so monkeypatching
+        # core.urllib.request works even when core.urllib is accessed first.
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        globals()["urllib"] = urllib
+        return urllib
+    module = __import__(name)
+    globals()[name] = module
+    return module
+
+
+def __getattr__(name: str) -> Any:
+    if name == "urllib" or name in _LAZY_STDLIB:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 Version = tuple[int, int, int]
 Main = Callable[[list[str]], int]
@@ -266,7 +300,11 @@ _VALUE_LONG_FLAGS = frozenset(
         "--upgrade-strategy",
     }
 )
+
+
 _FILE_URL = re.compile(r"(?i)^file(?:\+[a-z0-9.]+)?:")
+
+
 _RESERVED_SHORT_FLAGS = frozenset({"t", "p"})
 _VALUE_SHORT_FLAGS = frozenset({"e", "r", "c", "f", "i", "C"})
 
@@ -401,7 +439,7 @@ def _uv_executable_candidates(root: Path | None, uv_bin_dir: str) -> list[str]:
         if local_uv.is_file() and os.access(local_uv, os.X_OK):
             add(local_uv)
 
-    which_uv = shutil.which("uv")
+    which_uv = _lazy("shutil").which("uv")
     if which_uv:
         add(which_uv)
 
@@ -458,43 +496,55 @@ def find_uv(
     return candidates[0]
 
 
-_CREDENTIAL_URL = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)\S*@")
-_QUOTED_VALUE = (
-    r'(?:\\"(?:\\\\\\"|\\\\|\\[^"\\]|[^"\\])*\\"'
-    r'|"(?:\\.|[^"\\])*"'
-    r"|'(?:\\.|[^'\\])*')"
-)
-_SECRET_VALUE = rf"(?:{_QUOTED_VALUE}|\[[^\]\r\n]*\]|\S+)"
-_SECRET_NAME_STEM = (
-    r"(?:tokens?|api[_-]?keys?|passwords?|passwd|secrets?|private[_-]?keys?|access[_-]?keys?)"
-)
-_AUTH_HEADER_QUOTED = re.compile(
-    rf"(?i)((?:\\?[\"'])?(?<![A-Za-z0-9_-])(?:(?:proxy-)?authorization|(?:set-)?cookie)"
-    rf"(?![A-Za-z0-9_-])(?:\\?[\"'])?\s*[:=]\s*){_QUOTED_VALUE}"
-)
-_AUTH_HEADER_LINE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])((?:proxy-)?authorization\s*:\s*"
-    r"(?:(?:basic|bearer|token|digest|negotiate|ntlm|oauth|apikey|aws4-hmac-sha256)[ \t]+)?)[^\r\n]+"
-)
-_COOKIE_HEADER_LINE = re.compile(r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie\s*:\s*)[^\r\n]+")
-_BEARER_TOKEN = re.compile(rf"(?i)\b(bearer[ \t]+)(?:{_QUOTED_VALUE}|[A-Za-z0-9._~+/=-]{{8,}})")
-_SECRET_FIELD = re.compile(
-    rf"(?i)((?:\\?[\"'])?(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*{_SECRET_NAME_STEM}[A-Za-z0-9_-]*"
-    rf"(?:\\?[\"'])?)(\s*[=:]\s*){_SECRET_VALUE}"
-)
-_SECRET_FLAG = re.compile(
-    rf"(?i)((?<![A-Za-z0-9_-])--[A-Za-z0-9_-]*{_SECRET_NAME_STEM}[A-Za-z0-9_-]*)([ \t]+)"
-    rf"{_SECRET_VALUE}"
-)
-_SECRET_SPACE = re.compile(
-    r"(?i)((?<![A-Za-z0-9_-])(?:password|passwd|api[_-]?key|access[_-]?key|private[_-]?key)"
-    rf"(?![A-Za-z0-9_-]))([ \t]+)(?![=:])(?:{_QUOTED_VALUE}|\S+)"
-)
-_SECRET_ARG_ASSIGN = re.compile(
-    rf"(?i)((?<![A-Za-z0-9_-])[A-Za-z0-9_-]*{_SECRET_NAME_STEM}[A-Za-z0-9_-]*)([=:])(.+)$",
-    re.DOTALL,
-)
-_SECRET_FLAG_ONLY = re.compile(rf"(?i)^--[A-Za-z0-9_-]*{_SECRET_NAME_STEM}[A-Za-z0-9_-]*$")
+_REDACT_PATTERNS: tuple[re.Pattern[str], ...] | None = None
+
+
+def _get_redact_patterns() -> tuple[re.Pattern[str], ...]:
+    """Compile and cache credential redaction regexes on first use."""
+
+    global _REDACT_PATTERNS
+    if _REDACT_PATTERNS is not None:
+        return _REDACT_PATTERNS
+    quoted_value = (
+        r'(?:\\"(?:\\\\\\"|\\\\|\\[^"\\]|[^"\\])*\\"'
+        r'|"(?:\\.|[^"\\])*"'
+        r"|'(?:\\.|[^'\\])*')"
+    )
+    secret_value = rf"(?:{quoted_value}|\[[^\]\r\n]*\]|\S+)"
+    secret_name_stem = (
+        r"(?:tokens?|api[_-]?keys?|passwords?|passwd|secrets?|private[_-]?keys?|access[_-]?keys?)"
+    )
+    _REDACT_PATTERNS = (
+        re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)\S*@"),
+        re.compile(
+            rf"(?i)((?:\\?[\"'])?(?<![A-Za-z0-9_-])(?:(?:proxy-)?authorization|(?:set-)?cookie)"
+            rf"(?![A-Za-z0-9_-])(?:\\?[\"'])?\s*[:=]\s*){quoted_value}"
+        ),
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_-])((?:proxy-)?authorization\s*:\s*"
+            r"(?:(?:basic|bearer|token|digest|negotiate|ntlm|oauth|apikey|aws4-hmac-sha256)[ \t]+)?)[^\r\n]+"
+        ),
+        re.compile(r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie\s*:\s*)[^\r\n]+"),
+        re.compile(rf"(?i)\b(bearer[ \t]+)(?:{quoted_value}|[A-Za-z0-9._~+/=-]{{8,}})"),
+        re.compile(
+            rf"(?i)((?:\\?[\"'])?(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*{secret_name_stem}[A-Za-z0-9_-]*"
+            rf"(?:\\?[\"'])?)(\s*[=:]\s*){secret_value}"
+        ),
+        re.compile(
+            rf"(?i)((?<![A-Za-z0-9_-])--[A-Za-z0-9_-]*{secret_name_stem}[A-Za-z0-9_-]*)([ \t]+)"
+            rf"{secret_value}"
+        ),
+        re.compile(
+            r"(?i)((?<![A-Za-z0-9_-])(?:password|passwd|api[_-]?key|access[_-]?key|private[_-]?key)"
+            rf"(?![A-Za-z0-9_-]))([ \t]+)(?![=:])(?:{quoted_value}|\S+)"
+        ),
+        re.compile(
+            rf"(?i)((?<![A-Za-z0-9_-])[A-Za-z0-9_-]*{secret_name_stem}[A-Za-z0-9_-]*)([=:])(.+)$",
+            re.DOTALL,
+        ),
+        re.compile(rf"(?i)^--[A-Za-z0-9_-]*{secret_name_stem}[A-Za-z0-9_-]*$"),
+    )
+    return _REDACT_PATTERNS
 
 
 def _redact(text: str) -> str:
@@ -509,19 +559,34 @@ def _redact(text: str) -> str:
     leaking.
     """
 
-    text = _CREDENTIAL_URL.sub(r"\1***@", text)
-    text = _AUTH_HEADER_QUOTED.sub(r"\1***", text)
-    text = _AUTH_HEADER_LINE.sub(r"\1***", text)
-    text = _COOKIE_HEADER_LINE.sub(r"\1***", text)
-    text = _BEARER_TOKEN.sub(r"\1***", text)
-    text = _SECRET_FIELD.sub(r"\1\2***", text)
-    text = _SECRET_FLAG.sub(r"\1\2***", text)
-    return _SECRET_SPACE.sub(r"\1\2***", text)
+    (
+        cred_url,
+        auth_quoted,
+        auth_line,
+        cookie_line,
+        bearer_token,
+        secret_field,
+        secret_flag,
+        secret_space,
+        _arg_assign,
+        _flag_only,
+    ) = _get_redact_patterns()
+    text = cred_url.sub(r"\1***@", text)
+    text = auth_quoted.sub(r"\1***", text)
+    text = auth_line.sub(r"\1***", text)
+    text = cookie_line.sub(r"\1***", text)
+    text = bearer_token.sub(r"\1***", text)
+    text = secret_field.sub(r"\1\2***", text)
+    text = secret_flag.sub(r"\1\2***", text)
+    return secret_space.sub(r"\1\2***", text)
 
 
 def _redact_command(command: list[str]) -> list[str]:
     """Redact credentials in argv tokens, including multi-word and split flag values."""
 
+    patterns = _get_redact_patterns()
+    secret_arg_assign = patterns[8]
+    secret_flag_only = patterns[9]
     redacted: list[str] = []
     mask_next = False
     for part in command:
@@ -530,9 +595,9 @@ def _redact_command(command: list[str]) -> list[str]:
             mask_next = False
             continue
         masked = _redact(part)
-        masked = _SECRET_ARG_ASSIGN.sub(r"\1\2***", masked)
+        masked = secret_arg_assign.sub(r"\1\2***", masked)
         redacted.append(masked)
-        if _SECRET_FLAG_ONLY.match(part):
+        if secret_flag_only.match(part):
             mask_next = True
     return redacted
 
@@ -543,8 +608,9 @@ def run_command(command: list[str], cwd: Path, env: dict[str, str], timeout: int
     if not command:
         return {"returncode": 2, "stdout": "", "stderr": "empty command"}
 
+    subprocess_mod = _lazy("subprocess")
     try:
-        done = subprocess.run(
+        done = subprocess_mod.run(
             command,
             cwd=str(cwd),
             env=env,
@@ -555,7 +621,7 @@ def run_command(command: list[str], cwd: Path, env: dict[str, str], timeout: int
             timeout=timeout,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess_mod.SubprocessError) as exc:
         return {"returncode": 1, "stdout": "", "stderr": _redact(str(exc))[-2000:]}
     return {
         "returncode": done.returncode,
@@ -571,14 +637,14 @@ def interpreter_version(exe: str | Path) -> Version | None:
     if not path.is_file():
         return None
     result = run_command(
-        [str(path), "-c", "import sys; print(sys.version.split()[0])"],
+        [str(path), "-V"],
         path.parent,
         dict(os.environ),
         30,
     )
     if result.get("returncode") != 0:
         return None
-    return version_tuple(result.get("stdout", ""))
+    return version_tuple(result.get("stdout", "")) or version_tuple(result.get("stderr", ""))
 
 
 def _move_aside(path: Path, *, rename: Callable[[Path, Path], None] | None = None) -> Path:
@@ -666,7 +732,7 @@ def _current_platform_key() -> str | None:
     """Return the pinned uv release platform key for the current OS and CPU."""
 
     plat = str(sys.platform).lower()
-    machine = platform.machine().lower()
+    machine = str(_lazy("platform").machine()).lower()
     if plat == "darwin":
         if machine in {"arm64", "aarch64"}:
             return "darwin-arm64"
@@ -691,16 +757,15 @@ def _current_platform_key() -> str | None:
 def _download_https(url: str, timeout: int) -> bytes:
     """Download an HTTPS URL into memory up to ``_MAX_UV_ARCHIVE_BYTES``."""
 
-    parsed = urllib.parse.urlsplit(url)
+    urllib_mod = _lazy("urllib")
+    parsed = urllib_mod.parse.urlsplit(url)
     if parsed.scheme != "https":
         raise ValueError(f"refusing non-HTTPS download URL: {url!r}")
-    request = urllib.request.Request(  # noqa: S310
-        url, headers={"User-Agent": "python-mcp-bootstrap"}
-    )
+    request = urllib_mod.request.Request(url, headers={"User-Agent": "python-mcp-bootstrap"})
     chunks: list[bytes] = []
     total = 0
     # Scheme is explicitly validated above to be https:// only.
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+    with urllib_mod.request.urlopen(request, timeout=timeout) as response:
         while True:
             chunk = response.read(65536)
             if not chunk:
@@ -727,7 +792,8 @@ def _read_capped_stream(stream: IO[bytes]) -> bytes:
 
 
 def _extract_tar_uv_bytes(archive_bytes: bytes, binary_name: str) -> bytes:
-    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tar:
+    tarfile_mod = _lazy("tarfile")
+    with tarfile_mod.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tar:
         matches: list[tarfile.TarInfo] = []
         for member in tar.getmembers():
             if _escapes_project(member.name):
@@ -748,7 +814,8 @@ def _extract_tar_uv_bytes(archive_bytes: bytes, binary_name: str) -> bytes:
 
 
 def _extract_zip_uv_bytes(archive_bytes: bytes, binary_name: str) -> bytes:
-    with zipfile.ZipFile(io.BytesIO(archive_bytes), mode="r") as archive:
+    zipfile_mod = _lazy("zipfile")
+    with zipfile_mod.ZipFile(io.BytesIO(archive_bytes), mode="r") as archive:
         matches: list[zipfile.ZipInfo] = []
         for info in archive.infolist():
             normalized = info.filename.replace("\\", "/")
@@ -845,6 +912,9 @@ class _RealHost:
 
     @property
     def current_version(self) -> Version:
+        info = sys.version_info
+        if info.releaselevel == "final":
+            return (info.major, info.minor, info.micro)
         return version_tuple(sys.version.split()[0]) or (0, 0, 0)
 
     def venv_python(self, root: Path, venv_dir: str) -> Path:
@@ -867,6 +937,26 @@ class _RealHost:
     def probe(self, exe: str) -> Version | None:
         return interpreter_version(exe)
 
+    def probe_and_verify(
+        self, python: Path, spec: BootstrapSpec, root: Path, env: dict[str, str]
+    ) -> tuple[Version | None, bool]:
+        if not python.is_file():
+            return (None, False)
+        module = spec.verify_import
+        if module is None:
+            found = self.probe(str(python))
+            return (found, bool(found and found >= spec.required))
+        # Fuse version probe and isolated import check into a single -I -P subprocess.
+        code = f"import sys, importlib; print(sys.version.split()[0]); importlib.import_module({module!r})"
+        result = self.run([str(python), "-I", "-P", "-c", code], root, env, 60)
+        stdout_lines = str(result.get("stdout", "")).splitlines()
+        found = version_tuple(stdout_lines[0]) if stdout_lines else None
+        if found is None:
+            # Fall back to -V if -P is rejected (Python <3.11) or import output obscured line 1.
+            found = self.probe(str(python))
+        verified = bool(found and found >= spec.required and result.get("returncode") == 0)
+        return (found, verified)
+
     def exec(self, path: str, argv: list[str], env: dict[str, str]) -> int | None:
         return _default_exec(path, argv, env)
 
@@ -874,7 +964,7 @@ class _RealHost:
         src.rename(dst)
 
     def emit_report(self, payload: dict[str, Any]) -> None:
-        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        sys.stdout.write(_lazy("json").dumps(payload, indent=2) + "\n")
 
 
 class _HostOverrides:
@@ -934,6 +1024,18 @@ class _HostOverrides:
         if self._probe is not None:
             return self._probe(exe)
         return self._base.probe(exe)
+
+    def probe_and_verify(
+        self, python: Path, spec: BootstrapSpec, root: Path, env: dict[str, str]
+    ) -> tuple[Version | None, bool]:
+        if self._probe is None and self._run is None:
+            base_fn = getattr(self._base, "probe_and_verify", None)
+            if base_fn is not None:
+                return cast("tuple[Version | None, bool]", base_fn(python, spec, root, env))
+        found = self.probe(str(python))
+        if not found or found < spec.required:
+            return (found, False)
+        return (found, _installed(python, spec, root, env, self.run))
 
     def exec(self, path: str, argv: list[str], env: dict[str, str]) -> int | None:
         if self._exec_fn is not None:
@@ -1059,10 +1161,15 @@ def _install_pinned_uv(
     archive_name, expected_sha256 = UV_SHA256[platform_key]
     url = f"{UV_DOWNLOAD_BASE}/{UV_VERSION}/{archive_name}"
     download_cmd = ["download-uv", url]
+    hashlib_mod = _lazy("hashlib")
+    hmac_mod = _lazy("hmac")
+    tarfile_mod = _lazy("tarfile")
+    zipfile_mod = _lazy("zipfile")
+    urllib_mod = _lazy("urllib")
     try:
         archive_bytes = host.download(url, 120)
-        actual_sha256 = hashlib.sha256(archive_bytes).hexdigest()
-        if not hmac.compare_digest(actual_sha256, expected_sha256):
+        actual_sha256 = hashlib_mod.sha256(archive_bytes).hexdigest()
+        if not hmac_mod.compare_digest(actual_sha256, expected_sha256):
             raise ValueError(
                 f"SHA-256 mismatch for {archive_name}: expected {expected_sha256}, got {actual_sha256}"
             )
@@ -1075,9 +1182,9 @@ def _install_pinned_uv(
     except (
         OSError,
         ValueError,
-        tarfile.TarError,
-        zipfile.BadZipFile,
-        urllib.error.URLError,
+        tarfile_mod.TarError,
+        zipfile_mod.BadZipFile,
+        urllib_mod.error.URLError,
     ) as exc:
         detail = _redact(str(exc))
         steps.append(_step(download_cmd, {"returncode": 1, "stderr": detail}))
@@ -1105,14 +1212,32 @@ def _uv_upgrade_tip(
     )
 
 
+def _probe_and_verify(
+    host: _Host,
+    python: Path,
+    spec: BootstrapSpec,
+    root: Path,
+    env: dict[str, str],
+) -> tuple[Version | None, bool]:
+    """Probe ``python`` and verify ``spec.verify_import`` in one step when supported."""
+
+    fn = getattr(host, "probe_and_verify", None)
+    if fn is not None:
+        return cast("tuple[Version | None, bool]", fn(python, spec, root, env))
+    found = host.probe(str(python))
+    if not found or found < spec.required:
+        return (found, False)
+    return (found, _installed(python, spec, root, env, host.run))
+
+
 def _inspect_venv(root: Path, spec: BootstrapSpec, host: _Host) -> _VenvState:
     python = host.venv_python(root, spec.venv_dir)
     if not python.is_file():
         return _VenvState(python=python, status="missing_or_mismatch")
-    found = host.probe(str(python))
+    found, verified = _probe_and_verify(host, python, spec, root, dict(host.env))
     if not found or found < spec.required:
         return _VenvState(python=python, status="missing_or_mismatch", version=found)
-    if _installed(python, spec, root, dict(host.env), host.run):
+    if verified:
         return _VenvState(python=python, status="ready", version=found)
     return _VenvState(python=python, status="needs_repair", version=found)
 
@@ -1328,7 +1453,7 @@ def _default_exec(path: str, argv: list[str], env: dict[str, str]) -> int | None
     """Replace the process on POSIX; wait for the child on Windows."""
 
     if os.name == "nt":
-        return int(subprocess.call(argv, env=env))
+        return int(_lazy("subprocess").call(argv, env=env))
     os.execve(path, argv, env)
 
 
@@ -1446,7 +1571,8 @@ def bootstrap(
     continuation = main_fn or spec.package_main
 
     if parsed.override is not None:
-        found = host.probe(parsed.override)
+        override_path = Path(parsed.override)
+        found, verified = _probe_and_verify(host, override_path, spec, root, dict(host.env))
         if not found or found < spec.required:
             return _outcome(
                 "python_too_old",
@@ -1456,10 +1582,7 @@ def bootstrap(
                 pin=spec.pin,
                 override=True,
             ).emit(host)
-        override_path = Path(parsed.override)
-        if spec.verify_import is not None and not _installed(
-            override_path, spec, root, dict(host.env), host.run
-        ):
+        if spec.verify_import is not None and not verified:
             return _outcome(
                 "verify_import_failed",
                 spec,
