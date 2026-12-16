@@ -345,7 +345,37 @@ def test_current_platform_key_maps_supported_hosts(
 ) -> None:
     monkeypatch.setattr(sys, "platform", plat)
     monkeypatch.setattr(core.platform, "machine", lambda: machine)
+    monkeypatch.setattr(core.os, "confstr", lambda _name: "glibc 2.39", raising=False)
+    monkeypatch.setattr(core.platform, "libc_ver", lambda: ("glibc", "2.39"))
     assert core._current_platform_key() == expected
+
+
+def test_is_linux_glibc_uses_confstr_and_falls_back_to_libc_ver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(core.os, "confstr", lambda _name: "glibc 2.39", raising=False)
+    monkeypatch.setattr(
+        core.platform,
+        "libc_ver",
+        lambda: pytest.fail("libc_ver fallback should not run when confstr reports glibc"),
+    )
+    assert core._is_linux_glibc() is True
+
+    def fail_confstr(_name: str) -> str:
+        raise ValueError("unrecognized confstr")
+
+    monkeypatch.setattr(core.os, "confstr", fail_confstr, raising=False)
+    monkeypatch.setattr(core.platform, "libc_ver", lambda: ("glibc", "2.36"))
+    assert core._is_linux_glibc() is True
+
+    monkeypatch.setattr(core.platform, "libc_ver", lambda: ("", ""))
+    assert core._is_linux_glibc() is False
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(core.platform, "machine", lambda: "x86_64")
+    assert core._current_platform_key() is None
+    monkeypatch.setattr(core.platform, "machine", lambda: "aarch64")
+    assert core._current_platform_key() is None
 
 
 def test_download_https_rejects_non_https_and_oversized_responses(
@@ -433,6 +463,14 @@ def test_uv_install_is_a_human_tip_only() -> None:
         "-t",
         "-p",
         "-vt",
+        "-ffile:///tmp/wheels",
+        "-ifile:///tmp/index",
+        "-efile:///tmp/app",
+        "-egit+file:///tmp/repo",
+        "-fpkg@file:///tmp/x",
+        "-Ckey=file:///tmp/x",
+        "-f/tmp/x://y",
+        "-fC:tmp",
     ],
 )
 def test_spec_rejects_install_args_that_escape_the_project(value: str) -> None:
@@ -450,6 +488,7 @@ def test_spec_allows_short_flag_values_that_stay_local() -> None:
         "-f",
         "dist/wheels",
         "-ihttps://user:token@example/simple",
+        "-ihttps://example.com/file:foo",
     )
     assert BootstrapSpec(app="example-mcp", install_args=args).install_args == args
 
@@ -457,7 +496,14 @@ def test_spec_allows_short_flag_values_that_stay_local() -> None:
 def test_spec_allows_credentialed_url_install_args() -> None:
     """A URL is a package source, not a project path; reports redact it."""
 
-    args = ("--index-url=https://user:token@example/simple", "example-mcp")
+    args = (
+        "--index-url=https://user:token@example/simple",
+        "https://example.com/file:foo",
+        "https://user:pass@example.com/file:foo",
+        "pkg @ https://user:pass@example.com/file:foo",
+        "--find-links=https://example.com/file:foo",
+        "example-mcp",
+    )
     assert BootstrapSpec(app="example-mcp", install_args=args).install_args == args
 
 
@@ -479,7 +525,20 @@ def test_spec_rejects_a_bare_string_install_args() -> None:
         ("--find-links",),
         ("--index-url",),
         ("file:///tmp/wheels",),
+        ("file:",),
+        ("file:/tmp/x",),
+        ("git+file:///tmp/repo",),
+        ("hg+file:///tmp/repo",),
+        ("pkg @ file:///tmp/x",),
+        ("pkg@file:///tmp/x",),
+        ("pkg[extra]@file:///tmp/x",),
+        ("pkg @ file:/tmp/x",),
+        ("pkg @ git+file:///tmp/repo",),
+        ("pkg @ ../x",),
+        ("pkg @ /tmp/x",),
         ("--find-links=file:///tmp/wheels",),
+        ("--find-links=git+file:///tmp/wheels",),
+        ("--config-settings=k=file:///tmp/x",),
         ("C:tmp",),
         ("--target=C:/tmp",),
     ],

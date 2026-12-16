@@ -470,6 +470,37 @@ def test_bootstrap_sh_rejects_hash_mismatch_network_error_bad_arch_and_traversal
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+@pytest.mark.parametrize("arch", ["x86_64", "aarch64"])
+def test_bootstrap_sh_musl_linux_returns_needs_uv_without_downloading(
+    tmp_path: Path, arch: str
+) -> None:
+    project = tmp_path / f"proj-{arch}"
+    project.mkdir()
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+    _write_exec(
+        tool_bin / "uname",
+        f'#!/bin/sh\nif [ "$1" = "-s" ]; then echo Linux; else echo {arch}; fi\n',
+    )
+    _write_exec(
+        tool_bin / "ldd",
+        '#!/bin/sh\necho "musl libc (x86_64)" >&2\nexit 1\n',
+    )
+    _write_exec(
+        tool_bin / "curl",
+        "#!/bin/sh\necho unexpected-curl >&2\nexit 99\n",
+    )
+
+    res = _run_sh(script, ["--install-python"], tool_bin=tool_bin, home=tmp_path / "home")
+
+    assert res.returncode == 4, res.stderr
+    report = json.loads(res.stdout)
+    assert report["reason"] == "needs_uv"
+    assert report["tip"] == core.UV_INSTALL
+    assert not (project / ".uv-bin" / "uv").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
 def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
     tmp_path: Path,
 ) -> None:

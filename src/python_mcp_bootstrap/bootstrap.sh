@@ -712,6 +712,28 @@ compute_sha256() {
     return 1
 }
 
+is_linux_glibc() {
+    if command -v getconf >/dev/null 2>&1; then
+        _libc_ver=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+        case "$_libc_ver" in
+            *glibc*|*GLIBC*) return 0 ;;
+        esac
+    fi
+    if command -v ldd >/dev/null 2>&1; then
+        _ldd_out=$(ldd --version 2>&1 || true)
+        case "$_ldd_out" in
+            *musl*) return 1 ;;
+            *"GNU libc"*|*GLIBC*|*glibc*) return 0 ;;
+        esac
+    fi
+    for _musl_ld in /lib/ld-musl-*.so.1; do
+        if [ -e "$_musl_ld" ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
 resolve_uv_archive() {
     case "$UNAME_S:$UNAME_M" in
         Darwin:arm64|Darwin:aarch64)
@@ -723,10 +745,12 @@ resolve_uv_archive() {
             UV_EXPECTED_SHA256="$UV_SHA256_DARWIN_X86_64"
             ;;
         Linux:x86_64|Linux:amd64)
+            is_linux_glibc || return 1
             UV_ARCHIVE="$UV_ARCHIVE_LINUX_X86_64"
             UV_EXPECTED_SHA256="$UV_SHA256_LINUX_X86_64"
             ;;
         Linux:aarch64|Linux:arm64)
+            is_linux_glibc || return 1
             UV_ARCHIVE="$UV_ARCHIVE_LINUX_AARCH64"
             UV_EXPECTED_SHA256="$UV_SHA256_LINUX_AARCH64"
             ;;
@@ -748,6 +772,12 @@ if [ -z "$GOOD_UV" ]; then
     ensure_uname_s
     UNAME_M=$(uname -m 2>/dev/null || printf '')
     if ! resolve_uv_archive; then
+        case "$UNAME_S:$UNAME_M" in
+            Linux:x86_64|Linux:amd64|Linux:aarch64|Linux:arm64)
+                emit_error_report "needs_uv" "uv is not installed and automatic download requires glibc on Linux" "tip" "$UV_INSTALL_TIP"
+                exit 4
+                ;;
+        esac
         emit_error_report "provision_failed" "unsupported OS/architecture for pinned uv download: ${UNAME_S}/${UNAME_M}"
         exit 5
     fi

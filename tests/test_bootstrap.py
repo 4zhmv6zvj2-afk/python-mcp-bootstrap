@@ -1277,6 +1277,50 @@ def test_utf16_pin_file_returns_pin_write_failed(tmp_path: Path) -> None:
     assert result["ok"] is False
     assert result["reason"] == "pin_write_failed"
     assert result["detail"]
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_pin_write_directory_failure_cleans_up_pid_scoped_temp_file(tmp_path: Path) -> None:
+    """Failing ``os.replace`` on ``.python-version`` must not leave a ``.tmp`` file behind."""
+
+    spec = _spec()
+    (tmp_path / ".python-version").mkdir()
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=RunRecorder(),
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "pin_write_failed"
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_provision_moves_aside_dangling_venv_symlink(tmp_path: Path) -> None:
+    spec = _spec()
+    venv = tmp_path / ".venv"
+    missing_target = tmp_path / "missing-venv-target"
+    try:
+        venv.symlink_to(missing_target)
+    except OSError:
+        pytest.skip("symlinks are unavailable in this environment")
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=RunRecorder(),
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    assert not venv.is_symlink()
+    backup = tmp_path / ".venv.previous"
+    assert backup.is_symlink()
+    assert backup.readlink() == missing_target
 
 
 def test_floor_is_312_and_accepts_a_312_interpreter(tmp_path: Path) -> None:
@@ -2014,3 +2058,106 @@ def test_real_host_probe_and_verify_handles_noisy_stdout_and_legacy_python(tmp_p
     )
     legacy_py.chmod(0o755)
     assert real_host.probe_and_verify(legacy_py, spec, tmp_path, {}) == ((3, 10, 14), False)
+
+
+def test_post_handoff_reentry_skips_duplicate_verify_import_when_interpreter_matches(
+    tmp_path: Path,
+) -> None:
+    seen: list[list[str]] = []
+    spec = _spec(package_main=lambda args: seen.append(args) or 0)
+    python = _fake_venv(tmp_path, spec)
+    runner = RunRecorder()
+    host = FakeHost(
+        env={spec.env_var: str(python), core._HANDOFF_ENV_VAR: spec.env_var},
+        executable=str(python),
+        current=(3, 15, 2),
+        run=runner,
+    )
+
+    code = bootstrap(["--flag"], tmp_path, spec, _host=host)
+
+    assert code == 0
+    assert seen == [["--flag"]]
+    assert runner.commands == []
+    assert core._HANDOFF_ENV_VAR not in host.env
+
+
+def test_post_handoff_still_verifies_when_marker_missing_or_interpreter_differs(
+    tmp_path: Path,
+) -> None:
+    spec = _spec(package_main=lambda _args: 0)
+    python = _fake_venv(tmp_path, spec)
+
+    # 1. Missing _HANDOFF_ENV_VAR even when spec.env_var matches host.executable.
+    runner_no_marker = RunRecorder(failures={"example_mcp"})
+    host_no_marker = FakeHost(
+        env={spec.env_var: str(python)},
+        executable=str(python),
+        current=(3, 15, 2),
+        run=runner_no_marker,
+        probe=lambda _exe: (3, 15, 2),
+    )
+    code_no_marker = bootstrap([], tmp_path, spec, _host=host_no_marker)
+    assert code_no_marker == 6
+    assert any("example_mcp" in cmd for cmd in runner_no_marker.commands)
+
+    # 2. spec.env_var names a different interpreter than host.executable.
+    other_python = tmp_path / "other" / "python"
+    other_python.parent.mkdir(parents=True)
+    other_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    runner_diff = RunRecorder(failures={"example_mcp"})
+    host_diff = FakeHost(
+        env={spec.env_var: str(other_python), core._HANDOFF_ENV_VAR: spec.env_var},
+        executable=str(python),
+        current=(3, 15, 2),
+        run=runner_diff,
+        probe=lambda _exe: (3, 15, 2),
+    )
+    code_diff = bootstrap([], tmp_path, spec, _host=host_diff)
+    assert code_diff == 6
+    assert any("example_mcp" in cmd for cmd in runner_diff.commands)
+
+
+def test_post_handoff_does_not_resolve_venv_python_symlink_target(tmp_path: Path) -> None:
+    """A ``.venv/bin/python`` symlink must not match its base interpreter target."""
+
+    spec = _spec(package_main=lambda _args: 0)
+    base_python = tmp_path / "base" / "python"
+    base_python.parent.mkdir(parents=True)
+    base_python.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    venv_py = tmp_path / ".venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    try:
+        venv_py.symlink_to(base_python)
+    except OSError:
+        pytest.skip("symlinks are unavailable in this environment")
+
+    runner = RunRecorder(failures={"example_mcp"})
+    host = FakeHost(
+        env={spec.env_var: str(venv_py), core._HANDOFF_ENV_VAR: spec.env_var},
+        executable=str(base_python),
+        current=(3, 15, 2),
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+    code = bootstrap([], tmp_path, spec, _host=host)
+
+    assert code == 6
+    assert any("example_mcp" in cmd for cmd in runner.commands)
+
+
+def test_musl_linux_returns_needs_uv_when_uv_missing(tmp_path: Path) -> None:
+    host = FakeHost(
+        uv=None,
+        platform_key=None,
+        current=(3, 11, 13),
+        probe=lambda _exe: None,
+        download_fn=lambda *_args: pytest.fail("download must not run on musl Linux"),
+    )
+
+    code = bootstrap(["--install-python"], tmp_path, _spec(), _host=host)
+
+    assert code == 4
+    assert host.reports[0]["reason"] == "needs_uv"
+    assert host.reports[0]["tip"] == core.UV_INSTALL

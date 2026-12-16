@@ -16,7 +16,7 @@ arguments plus a `BootstrapSpec`:
 | `package_main` | In-process continuation when already on a good interpreter. Required when the entry point calls `bootstrap()` unconditionally: a missing continuation is an error (`missing_continuation`), never a silent re-exec | `None` |
 | `required` | Minimum final interpreter version | `(3, 12, 0)` |
 | `pin` | Plain final interpreter version (`X[.Y[.Z]]`) installed after consent; must be at or above `required` | `3.15` |
-| `install_args` | Arguments to `uv pip install`; path-like entries must not be absolute, Windows-rooted, or contain `..`, including attached short values (`-t/tmp/x`); `--target`, `--prefix`, `--root`, and `--python` (and short forms) are reserved | `("-e", ".")` |
+| `install_args` | Arguments to `uv pip install`; path-like entries, PEP 508 `@` targets, and `file:` / VCS `+file:` URLs must not be absolute, Windows-rooted, or contain `..`, including embedded long-flag values and attached short values (`-t/tmp/x`, `-ffile:///...`); `--target`, `--prefix`, `--root`, `--python`, `--system`, and `--break-system-packages` (and short forms) are reserved | `("-e", ".")` |
 | `requirements` | Optional project-relative, hash-pinned requirement files. Validated for existence before moving `.venv` or starting any subprocess (returning `runtime_requirements_failed`, exit `5`, if missing), then installed with `uv pip install --require-hashes -r <file>` before the project install, which then runs with `--no-deps` | `()` |
 | `build_requirements` | Optional project-relative, hash-pinned PEP 517 build requirement files. Validated for existence before provisioning, installed with `uv pip install --require-hashes -r <file>` before runtime `requirements`, and causes the project install to run with `--no-build-isolation` and `--no-deps` | `()` |
 | `verify_import` | Module imported, in isolated mode, to verify the install; must be dotted identifiers and must not contain Python keywords | `None` |
@@ -89,17 +89,17 @@ After explicit consent, `provision()` runs in this order:
    `uv` is missing (or older than `UV_MIN_FOR_PIN` when the venv must be
    (re)built and `spec.pin` is at or above default `PIN`):
    - When `spec.download_uv` is `True`, `MCP_BOOTSTRAP_NO_UV_DOWNLOAD` is not set
-     to a truthy value (`1`/`true`/`yes`), and the host platform/architecture is
-     in the pinned `UV_SHA256` manifest, download the pinned `uv` release archive
-     over HTTPS, verify its SHA-256 against the embedded digest, and extract
-     only `uv` / `uv.exe` safely (rejecting path traversal and symlinks) into
-     `root / spec.uv_bin_dir`.
-   - Otherwise, if no `uv` exists, return `needs_uv` (exit `4`) with the
-     official install tip. If a download or checksum verification fails, return
-     `provision_failed` (exit `5`).
-   If `.venv` needed replacement in step 1, move it aside now to
-   `.venv.previous[-N]` (never deleted); a lock or OS error returns
-   `venv_locked` (exit `5`).
+     to a truthy value (`1`/`true`/`yes`), and the host platform/architecture
+     (including glibc on Linux) is in the pinned `UV_SHA256` manifest, download
+     the pinned `uv` release archive over HTTPS, verify its SHA-256 against the
+     embedded digest, and extract only `uv` / `uv.exe` safely (rejecting path
+     traversal and symlinks) into `root / spec.uv_bin_dir`.
+   - Otherwise, if no `uv` exists (including on non-glibc / musl Linux), return
+     `needs_uv` (exit `4`) with the official install tip. If a download or
+     checksum verification fails, return `provision_failed` (exit `5`).
+   If `.venv` (including a dangling `.venv` symlink) needed replacement in step 1,
+   move it aside now to `.venv.previous[-N]` (never deleted); a lock or OS error
+   returns `venv_locked` (exit `5`).
 4. When the venv must be (re)built, run `uv python install <pin>` and then
    `uv venv .venv --python <pin>` (without `--seed`, so unpinned/unhashed
    `pip` is not downloaded from PyPI), with `UV_PYTHON_INSTALL_DIR` set to
@@ -165,7 +165,7 @@ or `uv` pre-installed can bootstrap from scratch:
   3. Existing usable Python `>= REQUIRED` (`/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `PATH`, Windows `py -3`, skipping Windows Store `WindowsApps` aliases).
 - macOS Xcode-popup rule: `/usr/bin/python3` is never invoked unless `xcode-select -p` exits `0`.
 - Without `--install-python`: downloads nothing, prints the typed consent JSON (`python_too_old` or `python_missing`, `needs_consent: true`, `card`, `pin`, `required`, `next`), and exits `3`.
-- With `--install-python`: if no `uv >= UV_MIN_FOR_PIN` is present, downloads the pinned `uv` release archive, verifies its SHA-256 against the embedded manifest (never `curl | sh` or `irm | iex`), extracts `uv` into `.uv-bin/`, runs `uv python install <PIN>` into `.uv-python`, and hands off via `uv run --no-project --python <PIN> <ENTRYPOINT> <forwarded args>`.
+- With `--install-python`: if no `uv >= UV_MIN_FOR_PIN` is present, downloads the pinned `uv` release archive (or returns `needs_uv` exit `4` with `tip` on non-glibc / musl Linux rather than downloading a glibc binary), verifies its SHA-256 against the embedded manifest (never `curl | sh` or `irm | iex`), extracts `uv` into `.uv-bin/`, runs `uv python install <PIN>` into `.uv-python`, and hands off via `uv run --no-project --python <PIN> <ENTRYPOINT> <forwarded args>`.
 
 ## Non-negotiable safety properties
 
@@ -179,13 +179,20 @@ or `uv` pre-installed can bootstrap from scratch:
 - The good-running path hands off to itself at most once, to record
   `spec.env_var`. A second pass that arrives with the variable already set and
   no continuation is a `missing_continuation` report (exit `7`), never a loop.
+  When re-entry arrives directly from that handoff (`_MCP_BOOTSTRAP_HANDED_OFF`
+  matches `spec.env_var`) and the running interpreter path matches the recorded
+  `spec.env_var` path (resolving only parent directories so a `.venv/bin/python`
+  symlink is not conflated with its base interpreter target), the duplicate
+  pre-continuation `verify_import` subprocess is skipped.
 - `root` is the trust boundary: it is the working directory for every step,
   and the consumer supplies it as its own project directory.
 - Bootstrap paths, `build_requirements` files, `requirements` files, and path-like `install_args` are
-  project-local: absolute, Windows-rooted, and `..` values are rejected,
-  whether they are separate arguments, embedded in a long flag, or attached to
-  a short flag (`-t/tmp/x`). Venv-redirecting flags (`--target`, `--prefix`,
-  `--root`, `--python` and short forms) are rejected.
+  project-local: absolute, Windows-rooted, `file:` / VCS `+file:` URLs, PEP 508
+  `@` targets, and `..` values are rejected, whether they are separate
+  arguments, embedded in a long flag, or attached to a short flag (`-t/tmp/x`,
+  `-ffile:///...`). Venv-redirecting flags (`--target`, `--prefix`, `--root`,
+  `--python`, `--system`, `--break-system-packages` and short forms) are
+  rejected.
 - Path checks are lexical: they do not resolve symlinks. A symlink inside the
   project can still point outside; the consumer owns that boundary.
 - Concurrent first runs against one project are not supported. There is no
