@@ -38,8 +38,8 @@ Zero-Python and zero-`uv` bootstrap support with Python-free starter scripts (`b
 - Reduced warm startup and discovery latency across `core.py`, `bootstrap.sh`,
   and `bootstrap.ps1`: lazy-loaded provisioning/archive/network stdlib modules
   and redaction regexes in `core.py`, switched `interpreter_version()` to
-  `python -V`, fused version probing with `-I -P` import verification in
-  `_RealHost.probe_and_verify()`, and eliminated redundant startup forks and
+  `python -V`, fused interpreter version probing with isolated `-I -P` import
+  verification into a single check, and eliminated redundant startup forks and
   duplicate `PATH`/candidate checks in the starter scripts.
 
 ## 0.3.4 — 2026-12-13
