@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -95,6 +99,8 @@ class FakeHost:
         venv_python_override: Path | None = None,
         uv: str | None = "/fake/uv",
         find_uv_fn: Callable[[], str | None] | None = None,
+        platform_key: str | None = None,
+        download_fn: Callable[[str, int], bytes] | None = None,
         run: core.Runner | None = None,
         probe: core.Probe | None = None,
         exec_fn: core.Exec | None = None,
@@ -107,6 +113,8 @@ class FakeHost:
         self._venv_python_override = venv_python_override
         self._uv = uv
         self._find_uv_fn = find_uv_fn
+        self._platform_key = platform_key
+        self._download_fn = download_fn
         self.runner: core.Runner = run if run is not None else RunRecorder()
         self._probe: core.Probe = probe if probe is not None else (lambda _exe: (3, 15, 2))
         self.execs = ExecRecorder()
@@ -119,10 +127,19 @@ class FakeHost:
             return self._venv_python_override
         return core._venv_python_for_platform(root, venv_dir, is_windows=self.is_windows)
 
-    def find_uv(self) -> str | None:
+    def find_uv(self, root: Path | None = None, uv_bin_dir: str = core.UV_BIN_DIR) -> str | None:
+        del root, uv_bin_dir
         if self._find_uv_fn is not None:
             return self._find_uv_fn()
         return self._uv
+
+    def platform_key(self) -> str | None:
+        return self._platform_key
+
+    def download(self, url: str, timeout: int) -> bytes:
+        if self._download_fn is not None:
+            return self._download_fn(url, timeout)
+        raise AssertionError(f"unexpected download in FakeHost: {url}")
 
     def run(
         self, command: list[str], cwd: Path, env: dict[str, str], timeout: int
@@ -1732,3 +1749,237 @@ def test_fake_venv_and_fake_host_stay_aligned_across_platforms(
     assert code == 0
     assert host.execs.calls[0][0] == str(expected_python)
     assert FakeHost().is_windows is (os.name == "nt")
+
+
+def _make_tar_gz(entries: list[tuple[str, bytes, int]]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, content, entry_type in entries:
+            info = tarfile.TarInfo(name=name)
+            info.type = bytes([entry_type]) if isinstance(entry_type, int) else tarfile.REGTYPE
+            if entry_type == 2:  # SYMTYPE
+                info.type = tarfile.SYMTYPE
+                info.linkname = "/etc/passwd"
+                tar.addfile(info)
+            else:
+                info.type = tarfile.REGTYPE
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+def _make_zip(entries: list[tuple[str, bytes, int]]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w") as zf:
+        for name, content, ext_attr in entries:
+            info = zipfile.ZipInfo(name)
+            info.external_attr = ext_attr
+            zf.writestr(info, content)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("platform_key", "is_windows", "exe_name"),
+    [
+        ("darwin-arm64", False, "uv"),
+        ("windows-x86_64", True, "uv.exe"),
+    ],
+)
+def test_provision_downloads_verifies_and_extracts_uv_when_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_key: str,
+    is_windows: bool,
+    exe_name: str,
+) -> None:
+    if is_windows:
+        archive = _make_zip([(exe_name, b"fake-uv-exe", 0)])
+        archive_name = "uv-x86_64-pc-windows-msvc.zip"
+    else:
+        archive = _make_tar_gz([(f"uv-aarch64-apple-darwin/{exe_name}", b"fake-uv-bin", 0)])
+        archive_name = "uv-aarch64-apple-darwin.tar.gz"
+    digest = hashlib.sha256(archive).hexdigest()
+    monkeypatch.setitem(core.UV_SHA256, platform_key, (archive_name, digest))
+
+    downloads: list[str] = []
+    runner = RunRecorder()
+    host = FakeHost(
+        uv=None,
+        is_windows=is_windows,
+        platform_key=platform_key,
+        download_fn=lambda url, _timeout: downloads.append(url) or archive,
+        run=runner,
+        current=(3, 11, 13),
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    code = bootstrap(["--install-python"], tmp_path, _spec(), _host=host)
+
+    assert code == 0
+    assert downloads == [f"{core.UV_DOWNLOAD_BASE}/{core.UV_VERSION}/{archive_name}"]
+    installed_uv = tmp_path / ".uv-bin" / exe_name
+    assert installed_uv.is_file()
+    assert runner.calls[0][0][0] == str(installed_uv)
+
+
+def test_provision_replaces_old_uv_with_pinned_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _make_tar_gz([("uv-aarch64-apple-darwin/uv", b"fresh-uv", 0)])
+    digest = hashlib.sha256(archive).hexdigest()
+    monkeypatch.setitem(core.UV_SHA256, "darwin-arm64", ("uv-aarch64-apple-darwin.tar.gz", digest))
+
+    calls: list[list[str]] = []
+
+    def runner(
+        command: list[str], _cwd: Path, _env: dict[str, str], _timeout: int
+    ) -> dict[str, Any]:
+        calls.append(command)
+        if command == ["/old/uv", "--version"]:
+            return {"returncode": 0, "stdout": "uv 0.11.27\n", "stderr": ""}
+        return {"returncode": 0, "stdout": "", "stderr": ""}
+
+    host = FakeHost(
+        uv="/old/uv",
+        is_windows=False,
+        platform_key="darwin-arm64",
+        download_fn=lambda _url, _t: archive,
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    result = provision(tmp_path, _spec(), _host=host)
+
+    assert result["ok"] is True
+    expected_uv = str(tmp_path / ".uv-bin" / "uv")
+    assert any(cmd[0] == expected_uv and cmd[1:3] == ["python", "install"] for cmd in calls)
+
+
+def test_provision_respects_no_uv_download_env_and_download_uv_flag(tmp_path: Path) -> None:
+    host_env = FakeHost(
+        env={core._NO_UV_DOWNLOAD_ENV: "1"},
+        uv=None,
+        platform_key="darwin-arm64",
+        download_fn=lambda *_args: pytest.fail("download must not run when disabled"),
+    )
+    res_env = provision(tmp_path, _spec(), _host=host_env)
+    assert res_env["ok"] is False
+    assert res_env["reason"] == "needs_uv"
+
+    host_flag = FakeHost(
+        uv=None,
+        platform_key="darwin-arm64",
+        download_fn=lambda *_args: pytest.fail("download must not run when download_uv=False"),
+    )
+    res_flag = provision(tmp_path, _spec(download_uv=False), _host=host_flag)
+    assert res_flag["ok"] is False
+    assert res_flag["reason"] == "needs_uv"
+
+
+def test_provision_rejects_uv_hash_mismatch_and_network_errors(tmp_path: Path) -> None:
+    bad_archive = _make_tar_gz([("uv-aarch64-apple-darwin/uv", b"tampered", 0)])
+    host_mismatch = FakeHost(
+        uv=None,
+        is_windows=False,
+        platform_key="darwin-arm64",
+        download_fn=lambda _url, _t: bad_archive,
+    )
+    res_mismatch = provision(tmp_path, _spec(), _host=host_mismatch)
+    assert res_mismatch["ok"] is False
+    assert res_mismatch["reason"] == "provision_failed"
+    assert "SHA-256 mismatch" in res_mismatch["detail"]
+    assert not (tmp_path / ".uv-bin" / "uv").exists()
+
+    def failing_download(_url: str, _t: int) -> bytes:
+        raise OSError("failed fetching https://user:secret_pw@example.com/uv.tar.gz")
+
+    host_net = FakeHost(
+        uv=None,
+        is_windows=False,
+        platform_key="darwin-arm64",
+        download_fn=failing_download,
+    )
+    res_net = provision(tmp_path, _spec(), _host=host_net)
+    assert res_net["ok"] is False
+    assert res_net["reason"] == "provision_failed"
+    assert "secret_pw" not in res_net["detail"]
+    assert "***@" in res_net["detail"]
+
+
+@pytest.mark.parametrize(
+    ("platform_key", "is_windows", "archive_name", "payload_fn"),
+    [
+        (
+            "darwin-arm64",
+            False,
+            "uv-aarch64-apple-darwin.tar.gz",
+            lambda: _make_tar_gz([("../evil", b"x", 0), ("uv", b"uv", 0)]),
+        ),
+        (
+            "darwin-arm64",
+            False,
+            "uv-aarch64-apple-darwin.tar.gz",
+            lambda: _make_tar_gz([("uv-dir/uv", b"", 2)]),
+        ),
+        (
+            "darwin-arm64",
+            False,
+            "uv-aarch64-apple-darwin.tar.gz",
+            lambda: _make_tar_gz([("uv-dir/other", b"x", 0)]),
+        ),
+        (
+            "windows-x86_64",
+            True,
+            "uv-x86_64-pc-windows-msvc.zip",
+            lambda: _make_zip([("../evil.exe", b"x", 0), ("uv.exe", b"x", 0)]),
+        ),
+        (
+            "windows-x86_64",
+            True,
+            "uv-x86_64-pc-windows-msvc.zip",
+            lambda: _make_zip([("uv.exe", b"symlink", 0o120777 << 16)]),
+        ),
+        (
+            "windows-x86_64",
+            True,
+            "uv-x86_64-pc-windows-msvc.zip",
+            lambda: _make_zip([("other.exe", b"x", 0)]),
+        ),
+    ],
+)
+def test_provision_rejects_unsafe_or_incomplete_uv_archives(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_key: str,
+    is_windows: bool,
+    archive_name: str,
+    payload_fn: Callable[[], bytes],
+) -> None:
+    archive = payload_fn()
+    digest = hashlib.sha256(archive).hexdigest()
+    monkeypatch.setitem(core.UV_SHA256, platform_key, (archive_name, digest))
+
+    host = FakeHost(
+        uv=None,
+        is_windows=is_windows,
+        platform_key=platform_key,
+        download_fn=lambda _url, _t: archive,
+    )
+    result = provision(tmp_path, _spec(), _host=host)
+    assert result["ok"] is False
+    assert result["reason"] == "provision_failed"
+    assert not (tmp_path / "evil").exists()
+    assert not (tmp_path / ".uv-bin" / ("uv.exe" if is_windows else "uv")).exists()
+
+
+def test_no_consent_never_downloads_uv(tmp_path: Path) -> None:
+    host = FakeHost(
+        uv=None,
+        platform_key="darwin-arm64",
+        download_fn=lambda *_args: pytest.fail("download must not run without consent"),
+        current=(3, 11, 13),
+        probe=lambda _exe: None,
+    )
+    code = bootstrap([], tmp_path, _spec(), _host=host)
+    assert code == 3
+    assert host.reports[0]["reason"] == "python_too_old"

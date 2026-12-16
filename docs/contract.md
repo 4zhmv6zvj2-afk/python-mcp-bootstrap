@@ -22,6 +22,8 @@ arguments plus a `BootstrapSpec`:
 | `verify_import` | Module imported, in isolated mode, to verify the install; must be dotted identifiers and must not contain Python keywords | `None` |
 | `card` | Consent text returned when a download would be needed; must be non-empty, and the default names `spec.pin` | built-in card |
 | `repair_card` | Consent text returned when an existing venv needs the app/MCP reinstalled | built-in repair card |
+| `uv_bin_dir` | Project-local directory where verified pinned `uv` is provisioned when needed; validated to stay inside the project | `.uv-bin` |
+| `download_uv` | Whether consented provisioning may download and SHA-256-verify pinned `uv` into `uv_bin_dir` when missing or older than `UV_MIN_FOR_PIN` | `True` |
 
 Bootstrap flags are reserved and removed before the application sees its
 arguments:
@@ -69,9 +71,9 @@ package at the project root therefore cannot hide a missing install.
 
 After explicit consent, `provision()` runs in this order:
 
-1. Resolve `uv` (including the project-local search paths). If it is missing,
-   return `needs_uv` (exit `4`) with the official install tip; uv is never
-   downloaded or installed.
+1. Resolve `uv` (checking `root / spec.uv_bin_dir`, `PATH`, and user-local install directories, preferring a candidate at or above `UV_MIN_FOR_PIN`). If `uv` is missing (or older than `UV_MIN_FOR_PIN` when `spec.pin` is at or above default `PIN`):
+   - When `spec.download_uv` is `True`, `MCP_BOOTSTRAP_NO_UV_DOWNLOAD` is not set to a truthy value (`1`/`true`/`yes`), and the host platform/architecture is in the pinned `UV_SHA256` manifest, download the pinned `uv` release archive over HTTPS, verify its SHA-256 against the embedded digest, and extract only `uv` / `uv.exe` safely (rejecting path traversal and symlinks) into `root / spec.uv_bin_dir`.
+   - Otherwise, if no `uv` exists, return `needs_uv` (exit `4`) with the official install tip. If a download or checksum verification fails, return `provision_failed` (exit `5`).
 2. If a `.venv` exists, probe it:
    - meets the floor and passes `verify_import` (when configured) — reuse it:
      no download, no new venv, and no pin write;
@@ -125,7 +127,7 @@ file is left exactly as it was (including when it is absent).
 |---|---|---|
 | `0` | — | Handoff or in-process continuation succeeded |
 | `2` | `python_flag_missing` | `--python` had no value |
-| `3` | `python_too_old` | No usable interpreter and no consent |
+| `3` | `python_too_old`, `python_missing` | No usable interpreter and no consent (starter scripts emit `python_missing` when no Python is found) |
 | `4` | `needs_uv` | Consent was given, but uv is not installed; `tip` carries the official install instructions |
 | `5` | `provision_failed`, `venv_locked`, `pin_write_failed`, `verify_import_failed`, `build_requirements_failed`, `runtime_requirements_failed` | Provisioning, verification, pin write, or a hash-pinned requirements install failed; `verify_import_failed` is reported when an explicitly chosen interpreter cannot import `verify_import`; `build_requirements_failed` and `runtime_requirements_failed` stop before the project install |
 | `6` | `needs_install` | Existing venv is missing the app/MCP; consent is needed to repair it |
@@ -138,6 +140,20 @@ stderr. Reports include `app` plus the keys used by consumers: `ok`,
 `installed`, `reason`, `found`, `required`, `pin`, `needs_consent`, `card`,
 `next`, `tip`, `override`, `steps`, `interpreter`, `python_version`, and
 `ran_install`.
+
+## Zero-Python starter scripts (`bootstrap.sh` / `bootstrap.ps1`)
+
+Consumers may also vendor `bootstrap.sh` (POSIX `sh`, macOS/Linux) and
+`bootstrap.ps1` (PowerShell 5.1+ / 7+, Windows) so users without any Python
+or `uv` pre-installed can bootstrap from scratch:
+
+- Detection order (before any download):
+  1. Existing `.venv` Python (`>= REQUIRED`).
+  2. Existing `uv` in `.uv-bin/`, `PATH`, `~/.local/bin`, `~/.cargo/bin` (plus `%LOCALAPPDATA%\uv` and WinGet links on Windows) at or above `UV_MIN_FOR_PIN` (reusing already-installed managed Python in `.uv-python` offline via `--no-python-downloads`).
+  3. Existing usable Python `>= REQUIRED` (`/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `PATH`, Windows `py -3`, skipping Windows Store `WindowsApps` aliases).
+- macOS Xcode-popup rule: `/usr/bin/python3` is never invoked unless `xcode-select -p` exits `0`.
+- Without `--install-python`: downloads nothing, prints the typed consent JSON (`python_too_old` or `python_missing`, `needs_consent: true`, `card`, `pin`, `required`, `next`), and exits `3`.
+- With `--install-python`: if no `uv >= UV_MIN_FOR_PIN` is present, downloads the pinned `uv` release archive, verifies its SHA-256 against the embedded manifest (never `curl | sh` or `irm | iex`), extracts `uv` into `.uv-bin/`, runs `uv python install <PIN>` into `.uv-python`, and hands off via `uv run --no-project --python <PIN> <ENTRYPOINT> <forwarded args>`.
 
 ## Non-negotiable safety properties
 

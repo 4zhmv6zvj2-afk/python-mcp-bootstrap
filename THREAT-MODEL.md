@@ -42,17 +42,17 @@
 
 ## Surfaces
 ### S1 Bootstrap runtime and provisioning API
-- paths: `src/python_mcp_bootstrap/core.py`, `src/python_mcp_bootstrap/__init__.py`
+- paths: `src/python_mcp_bootstrap/core.py`, `src/python_mcp_bootstrap/__init__.py`, `src/python_mcp_bootstrap/bootstrap.sh`, `src/python_mcp_bootstrap/bootstrap.ps1`
 - reached by: P1, P2, P3
-- input: `args` (`--python`, `--install-python`, `--`, app args), `os.environ`, `root` filesystem state, and `BootstrapSpec` fields (`app`, `entrypoint`, `env_var`, `required`, `pin`, `install_args`, `requirements`, `build_requirements`, `verify_import`, `venv_dir`, `python_dir`, `pin_file`, cards).
+- input: `args` (`--python`, `--install-python`, `--`, app args), `os.environ`, `root` filesystem state, and `BootstrapSpec` fields (`app`, `entrypoint`, `env_var`, `required`, `pin`, `install_args`, `requirements`, `build_requirements`, `verify_import`, `venv_dir`, `python_dir`, `pin_file`, `uv_bin_dir`, `download_uv`, cards).
 - invariants:
-  - I1 No download, install, or provisioning subprocess runs without explicit `--install-python` consent; missing `uv` returns a human `tip` and never executes `curl | sh`. Enforced: `src/python_mcp_bootstrap/core.py` `bootstrap`, `provision`, `find_uv`.
+  - I1 No download, install, or provisioning subprocess runs without explicit `--install-python` consent; when consented provisioning needs `uv`, only HTTPS downloads matching the embedded `UV_VERSION` / `UV_SHA256` manifest are extracted (with path-traversal and symlink checks) into project-local `uv_bin_dir`, and `curl | sh` / `irm | iex` is never executed. When `download_uv` is disabled (`download_uv=False` or `MCP_BOOTSTRAP_NO_UV_DOWNLOAD=1`) or on an unsupported platform, missing `uv` returns a human `tip` (`needs_uv`). On macOS, `/usr/bin/python3` is never invoked unless `xcode-select -p` exits `0`. Enforced: `src/python_mcp_bootstrap/core.py` `bootstrap`, `provision`, `_install_pinned_uv`, `_safe_extract_uv`, `find_uv`; `bootstrap.sh`, `bootstrap.ps1`.
   - I2 All subprocesses use fixed argv lists with `shell=False` and no shell executor. Enforced: `src/python_mcp_bootstrap/core.py` `run_command`, `_default_exec`.
   - I3 Project-local paths and path-like `install_args` reject absolute, Windows-rooted, `file:` URL, and `..` values lexically, and reject venv-redirecting flags (`--target`, `--prefix`, `--root`, `--python`, `--system`, `--break-system-packages`, `-t`, `-p`). Enforced: `src/python_mcp_bootstrap/core.py` `BootstrapSpec.__post_init__`, `_escapes_project`, `_short_flag_problem`, `_require_project_install_args`.
   - I4 `verify_import` accepts only dotted non-keyword identifiers and runs isolated (`-I -P`). Enforced: `src/python_mcp_bootstrap/core.py` `_valid_module`, `_verify_command`, `_installed`.
   - I5 Existing `.venv` directories are moved aside rather than deleted; credential-shaped values are redacted before entering JSON reports; re-entry without continuation returns `missing_continuation` (exit `7`). Enforced: `src/python_mcp_bootstrap/core.py` `_move_aside`, `_redact`, `_step`, `run_command`, `_handed_off`, `bootstrap`.
   - I6 `build_requirements` and `requirements` install with `uv pip install --require-hashes -r` before project install, which adds `--no-deps` (and `--no-build-isolation` when `build_requirements` is set). Enforced: `src/python_mcp_bootstrap/core.py` `provision`.
-- sinks: `subprocess.run`, `os.execve` / `subprocess.call`, filesystem rename/write (`.venv.previous*`, `.python-version`), stdout JSON reports.
+- sinks: `subprocess.run`, `os.execve` / `subprocess.call`, HTTPS download of pinned `uv` archive (`urllib.request.urlopen` / `curl` / `Invoke-WebRequest`), filesystem rename/write (`.venv.previous*`, `.python-version`, `.uv-bin/*`), stdout JSON reports.
 
 ### S2 Diagnostic CLI
 - paths: `src/python_mcp_bootstrap/cli.py`, `src/python_mcp_bootstrap/__main__.py`

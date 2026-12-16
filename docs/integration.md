@@ -1,8 +1,9 @@
 # Consumer integration
 
 Consumers pin a released version of this repository and vendor
-`src/python_mcp_bootstrap/core.py`. The vendored file is committed with a
-manifest so drift is visible in review.
+`src/python_mcp_bootstrap/core.py` (plus optionally the zero-Python starter
+scripts `bootstrap.sh` and `bootstrap.ps1`). The vendored files are committed
+with a `VENDOR.json` manifest so drift is visible in review.
 
 A runnable example lives in [`examples/first_run.py`](../examples/first_run.py).
 It imports a vendored `_vendor/python_mcp_bootstrap.py`; CI generates that copy
@@ -13,25 +14,54 @@ against real `uv` on Python 3.12.
 
 ```text
 consumer/
+├── bootstrap.sh                  # optional POSIX starter (--starters-dir .)
+├── bootstrap.ps1                 # optional Windows starter (--starters-dir .)
 ├── src/<package>/_vendor/
 │   ├── python_mcp_bootstrap.py   # copied core.py
-│   └── VENDOR.json               # source tag, commit, sha256
+│   └── VENDOR.json               # source tag, commit, per-file sha256
 └── first_run.py                  # tiny adapter, must run on older Python
 ```
 
-`VENDOR.json` should record:
+Use `--with-starters` to place `bootstrap.sh` and `bootstrap.ps1` alongside
+`python_mcp_bootstrap.py`, or `--starters-dir .` to place them at the consumer
+repository root:
+
+```bash
+python scripts/vendor.py \
+  --target /path/to/consumer \
+  --dest src/<package>/_vendor/python_mcp_bootstrap.py \
+  --starters-dir .
+```
+
+When starters are included, `VENDOR.json` records both the core `"file"` /
+`"sha256"` fields and a `"files"` map covering all three vendored files and
+their SHA-256 digests:
 
 ```json
 {
   "name": "python-mcp-bootstrap",
-  "version": "0.3.0",
-  "tag": "v0.3.0",
+  "version": "0.3.4",
+  "tag": "v0.3.4",
   "commit": "<full commit>",
   "source": "https://github.com/4zhmv6zvj2-afk/python-mcp-bootstrap",
   "file": "python_mcp_bootstrap.py",
-  "sha256": "<sha256 of the vendored file>"
+  "sha256": "<sha256 of python_mcp_bootstrap.py>",
+  "files": {
+    "bootstrap.ps1": "<sha256 of bootstrap.ps1>",
+    "bootstrap.sh": "<sha256 of bootstrap.sh>",
+    "src/<package>/_vendor/python_mcp_bootstrap.py": "<sha256 of python_mcp_bootstrap.py>"
+  }
 }
 ```
+
+Use `--check` with the same `--with-starters` or `--starters-dir` flag to
+verify all three files and their `VENDOR.json` digests without writing.
+
+Starter scripts accept consumer environment overrides (`MCP_BOOTSTRAP_APP`,
+`MCP_BOOTSTRAP_ENTRYPOINT`, `MCP_BOOTSTRAP_PIN`, `MCP_BOOTSTRAP_REQUIRED`,
+`MCP_BOOTSTRAP_VENV_DIR`, `MCP_BOOTSTRAP_PYTHON_DIR`,
+`MCP_BOOTSTRAP_UV_BIN_DIR`, and `MCP_BOOTSTRAP_NO_UV_DOWNLOAD=1`) and forward
+all unknown CLI flags to `first_run.py`.
 
 ## Consumer adapter
 

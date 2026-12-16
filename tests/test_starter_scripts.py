@@ -1,0 +1,549 @@
+"""Tests for zero-Python starter scripts (bootstrap.sh and bootstrap.ps1) and manifest sync."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+from pathlib import Path
+
+import pytest
+from scripts.release_check import LOCAL_PATTERNS
+from scripts.vendor import check_uv_manifest_sync
+
+from python_mcp_bootstrap import core
+
+ROOT = Path(__file__).resolve().parents[1]
+PKG_DIR = ROOT / "src" / "python_mcp_bootstrap"
+BOOTSTRAP_SH = PKG_DIR / "bootstrap.sh"
+BOOTSTRAP_PS1 = PKG_DIR / "bootstrap.ps1"
+
+_SYSTEM_TOOLS = (
+    "awk",
+    "chmod",
+    "cp",
+    "dirname",
+    "find",
+    "head",
+    "mkdir",
+    "mktemp",
+    "mv",
+    "openssl",
+    "readlink",
+    "rm",
+    "sed",
+    "sh",
+    "sha256sum",
+    "shasum",
+    "tar",
+    "tr",
+    "uname",
+    "wc",
+)
+
+
+def _isolated_tool_bin(tmp_path: Path) -> Path:
+    """Create a hermetic PATH directory with POSIX core tools, excluding python/uv/curl."""
+
+    tool_bin = tmp_path / "tool-bin"
+    tool_bin.mkdir(parents=True, exist_ok=True)
+    for name in _SYSTEM_TOOLS:
+        resolved = shutil.which(name)
+        if resolved:
+            link = tool_bin / name
+            if not link.exists():
+                link.symlink_to(resolved)
+    return tool_bin
+
+
+def _write_exec(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or path.exists():
+        path.unlink()
+    path.write_text(body, encoding="utf-8", newline="\n")
+    path.chmod(0o755)
+    return path
+
+
+def _make_tar_gz_bytes(entries: list[tuple[str, bytes]]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, content in entries:
+            info = tarfile.TarInfo(name=name)
+            info.type = tarfile.REGTYPE
+            info.mode = 0o755
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+def _copy_starter(project: Path) -> Path:
+    dest = project / "bootstrap.sh"
+    shutil.copyfile(BOOTSTRAP_SH, dest)
+    dest.chmod(0o755)
+    return dest
+
+
+def _run_sh(
+    script: Path,
+    args: list[str],
+    *,
+    tool_bin: Path,
+    home: Path,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        "PATH": str(tool_bin),
+        "HOME": str(home),
+        "TMPDIR": str(script.parent),
+        "MCP_BOOTSTRAP_FIXED_PYTHONS": "",
+    }
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        ["/bin/sh", str(script), *args],
+        cwd=str(script.parent),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def test_uv_manifest_is_identical_across_core_sh_and_ps1() -> None:
+    assert check_uv_manifest_sync(ROOT) == []
+
+
+def test_uv_manifest_sync_detects_drift(tmp_path: Path) -> None:
+    pkg = tmp_path / "src" / "python_mcp_bootstrap"
+    pkg.mkdir(parents=True)
+    for src in (PKG_DIR / "core.py", BOOTSTRAP_SH, BOOTSTRAP_PS1):
+        shutil.copyfile(src, pkg / src.name)
+
+    sh_text = (pkg / "bootstrap.sh").read_text(encoding="utf-8")
+    (pkg / "bootstrap.sh").write_text(
+        sh_text.replace(core.UV_VERSION, "0.99.0"), encoding="utf-8", newline="\n"
+    )
+    errors = check_uv_manifest_sync(tmp_path)
+    assert any("UV_VERSION" in err for err in errors)
+
+
+def test_starter_scripts_are_ascii_and_free_of_unsafe_patterns() -> None:
+    for path in (BOOTSTRAP_SH, BOOTSTRAP_PS1):
+        raw = path.read_bytes()
+        raw.decode("ascii")  # pure 7-bit ASCII for POSIX sh and PowerShell 5.1 safety
+        text = raw.decode("ascii")
+        lowered = text.lower()
+        assert "| sh" not in lowered
+        assert "| bash" not in lowered
+        assert "irm " not in lowered
+        assert "invoke-expression" not in lowered
+        for pattern in LOCAL_PATTERNS:
+            assert pattern.lower() not in lowered
+
+
+def test_bootstrap_ps1_structural_and_security_contract() -> None:
+    text = BOOTSTRAP_PS1.read_text(encoding="ascii")
+    assert "Scripts" in text and "python.exe" in text
+    assert ".uv-bin" in text and "uv.exe" in text
+    assert "LOCALAPPDATA" in text
+    assert r"Microsoft\WinGet\Links\uv.exe" in text
+    assert "Microsoft\\WindowsApps\\python*.exe".lower() in text.lower()
+    assert "Get-FileHash -Algorithm SHA256" in text
+    assert "Invoke-WebRequest -UseBasicParsing" in text
+    assert "uv_bin_dir" in text.lower() or "UV_BIN_DIR" in text
+    assert "UV_PYTHON_INSTALL_DIR" in text
+    assert "UV_PYTHON_DOWNLOADS" in text
+    assert "UV_PYTHON_PREFERENCE" in text
+    assert "UV_NO_PROGRESS" in text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_passes_sh_syntax_and_optional_shellcheck() -> None:
+    syntax = subprocess.run(
+        ["/bin/sh", "-n", str(BOOTSTRAP_SH)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    shellcheck = shutil.which("shellcheck")
+    if shellcheck:
+        lint = subprocess.run(
+            [shellcheck, str(BOOTSTRAP_SH)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert lint.returncode == 0, lint.stdout + lint.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_refuses_download_without_consent_when_python_missing(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+    curl_log = tmp_path / "curl.log"
+    _write_exec(
+        tool_bin / "curl",
+        f"#!/bin/sh\necho called >> '{curl_log}'\nexit 1\n",
+    )
+
+    res = _run_sh(script, [], tool_bin=tool_bin, home=tmp_path / "home")
+    assert res.returncode == 3, res.stderr
+    report = json.loads(res.stdout)
+    assert report["ok"] is False
+    assert report["reason"] == "python_missing"
+    assert report["found"] is None
+    assert report["needs_consent"] is True
+    assert report["required"] == ">=3.12"
+    assert report["pin"] == core.PIN
+    assert "--install-python" in report["next"]
+    assert not curl_log.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_reports_python_too_old_and_respects_double_dash(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+    _write_exec(tool_bin / "python3", "#!/bin/sh\necho '3.9.6'\n")
+
+    # Even with `-- --install-python`, consent is not granted after `--`.
+    res = _run_sh(
+        script,
+        ["--", "--install-python"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+    )
+    assert res.returncode == 3, res.stderr
+    report = json.loads(res.stdout)
+    assert report["reason"] == "python_too_old"
+    assert report["found"] == "3.9.6"
+    assert report["needs_consent"] is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_never_invokes_usr_bin_python3_without_xcode_clt(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+
+    # Simulate macOS where `xcode-select -p` exits 1 and a symlink points to /usr/bin/python3.
+    _write_exec(
+        tool_bin / "uname",
+        '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Darwin; else echo arm64; fi\n',
+    )
+    _write_exec(tool_bin / "xcode-select", "#!/bin/sh\nexit 1\n")
+    (tool_bin / "python3").symlink_to("/usr/bin/python3")
+
+    res = _run_sh(script, [], tool_bin=tool_bin, home=tmp_path / "home")
+    assert res.returncode == 3, res.stderr
+    report = json.loads(res.stdout)
+    # Must report python_missing (not python_too_old from /usr/bin/python3).
+    assert report["reason"] == "python_missing"
+    assert report["found"] is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_hands_off_to_existing_venv_and_forwards_flags(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "proj"
+    venv_py = project / ".venv" / "bin" / "python"
+    _write_exec(
+        venv_py,
+        "#!/bin/sh\n"
+        'if [ "$1" = "-c" ]; then echo \'3.15.2\'; exit 0; fi\n'
+        "printf 'ENTRY=%s\\n' \"$1\"\n"
+        "shift\n"
+        'for a in "$@"; do printf \'ARG=%s\\n\' "$a"; done\n',
+    )
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+
+    res = _run_sh(
+        script,
+        ["--attach-antigravity", "--no-reviewer", "arg with spaces"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+    )
+    assert res.returncode == 0, res.stderr
+    lines = res.stdout.splitlines()
+    assert lines[0] == f"ENTRY={project / 'first_run.py'}"
+    assert lines[1:] == [
+        "ARG=--attach-antigravity",
+        "ARG=--no-reviewer",
+        "ARG=arg with spaces",
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_python_flag_missing_exits_2(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+
+    for bad_args in (["--python"], ["--python="], ["--python", "--install-python"]):
+        res = _run_sh(script, bad_args, tool_bin=tool_bin, home=tmp_path / "home")
+        assert res.returncode == 2
+        assert json.loads(res.stdout)["reason"] == "python_flag_missing"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_no_uv_download_env_returns_needs_uv(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+
+    res = _run_sh(
+        script,
+        ["--install-python"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+        extra_env={"MCP_BOOTSTRAP_NO_UV_DOWNLOAD": "1"},
+    )
+    assert res.returncode == 4
+    report = json.loads(res.stdout)
+    assert report["reason"] == "needs_uv"
+    assert "docs.astral.sh" in report["tip"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_rejects_hash_mismatch_network_error_bad_arch_and_traversal(
+    tmp_path: Path,
+) -> None:
+    tool_bin = _isolated_tool_bin(tmp_path)
+    _write_exec(
+        tool_bin / "uname",
+        '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Linux; else echo x86_64; fi\n',
+    )
+
+    # 1. Hash mismatch: archive has wrong contents for embedded SHA-256.
+    proj_mismatch = tmp_path / "mismatch"
+    proj_mismatch.mkdir()
+    script_mismatch = _copy_starter(proj_mismatch)
+    bad_tar = tmp_path / "bad.tar.gz"
+    bad_tar.write_bytes(_make_tar_gz_bytes([("uv-x86_64-unknown-linux-gnu/uv", b"tampered")]))
+    _write_exec(
+        tool_bin / "curl",
+        f"#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n"
+        f'  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
+        f"  shift\ndone\ncp '{bad_tar}' \"$out\"\n",
+    )
+    res_mismatch = _run_sh(
+        script_mismatch, ["--install-python"], tool_bin=tool_bin, home=tmp_path / "home"
+    )
+    assert res_mismatch.returncode == 5
+    assert "SHA-256 mismatch" in json.loads(res_mismatch.stdout)["detail"]
+    assert not (proj_mismatch / ".uv-bin" / "uv").exists()
+
+    # 2. Traversal attack in archive even with matching checksum.
+    proj_trav = tmp_path / "traversal"
+    proj_trav.mkdir()
+    trav_bytes = _make_tar_gz_bytes([("../evil", b"pwn"), ("uv-dir/uv", b"#!/bin/sh\n")])
+    trav_tar = tmp_path / "trav.tar.gz"
+    trav_tar.write_bytes(trav_bytes)
+    trav_sha = hashlib.sha256(trav_bytes).hexdigest()
+    script_trav = _copy_starter(proj_trav)
+    script_trav.write_text(
+        script_trav.read_text(encoding="utf-8").replace(
+            core.UV_SHA256["linux-x86_64"][1], trav_sha
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    _write_exec(
+        tool_bin / "curl",
+        f"#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n"
+        f'  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
+        f"  shift\ndone\ncp '{trav_tar}' \"$out\"\n",
+    )
+    res_trav = _run_sh(script_trav, ["--install-python"], tool_bin=tool_bin, home=tmp_path / "home")
+    assert res_trav.returncode == 5
+    assert "unsafe path" in json.loads(res_trav.stdout)["detail"]
+    assert not (proj_trav / "evil").exists()
+
+    # 3. Network failure.
+    _write_exec(tool_bin / "curl", "#!/bin/sh\nexit 22\n")
+    res_net = _run_sh(
+        script_mismatch, ["--install-python"], tool_bin=tool_bin, home=tmp_path / "home"
+    )
+    assert res_net.returncode == 5
+    assert json.loads(res_net.stdout)["reason"] == "provision_failed"
+
+    # 4. Unsupported architecture.
+    _write_exec(
+        tool_bin / "uname",
+        '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Plan9; else echo mips; fi\n',
+    )
+    res_arch = _run_sh(
+        script_mismatch, ["--install-python"], tool_bin=tool_bin, home=tmp_path / "home"
+    )
+    assert res_arch.returncode == 5
+    assert "unsupported" in json.loads(res_arch.stdout)["detail"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    tool_bin = _isolated_tool_bin(tmp_path)
+    _write_exec(
+        tool_bin / "uname",
+        '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Linux; else echo x86_64; fi\n',
+    )
+
+    uv_log = tmp_path / "uv_calls.log"
+    fake_uv_body = (
+        "#!/bin/sh\n"
+        f"printf 'CMD=%s\\n' \"$*\" >> '{uv_log}'\n"
+        f"printf 'ENV=%s|%s|%s|%s\\n' "
+        '"${UV_PYTHON_INSTALL_DIR:-}" "${UV_PYTHON_DOWNLOADS:-}" '
+        '"${UV_PYTHON_PREFERENCE:-}" "${UV_NO_PROGRESS:-}" >> '
+        f"'{uv_log}'\n"
+        'if [ "$1" = "--version" ]; then echo \'uv 0.13.7\'; exit 0; fi\n'
+        'if [ "$1" = "python" ] && [ "$2" = "find" ]; then exit 1; fi\n'
+        'if [ "$1" = "python" ] && [ "$2" = "install" ]; then exit 0; fi\n'
+        'if [ "$1" = "run" ]; then\n'
+        "  printf 'RUN_OK:%s\\n' \"$*\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 2\n"
+    ).encode()
+
+    archive_bytes = _make_tar_gz_bytes([("uv-x86_64-unknown-linux-gnu/uv", fake_uv_body)])
+    archive_path = tmp_path / "uv.tar.gz"
+    archive_path.write_bytes(archive_bytes)
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+
+    script = _copy_starter(project)
+    script.write_text(
+        script.read_text(encoding="utf-8").replace(core.UV_SHA256["linux-x86_64"][1], archive_sha),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    _write_exec(
+        tool_bin / "curl",
+        f"#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n"
+        f'  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
+        f"  shift\ndone\ncp '{archive_path}' \"$out\"\n",
+    )
+
+    # Existing old uv (< 0.13.0) on PATH must still trigger pinned uv download.
+    _write_exec(tool_bin / "uv", "#!/bin/sh\necho 'uv 0.11.27'\n")
+
+    res = _run_sh(
+        script,
+        ["--install-python", "--attach-antigravity", "--no-reviewer"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+    )
+    assert res.returncode == 0, res.stderr
+    assert (project / ".uv-bin" / "uv").is_file()
+    assert (
+        f"RUN_OK:run --no-project --python 3.15 {project / 'first_run.py'} --install-python --attach-antigravity --no-reviewer"
+        in res.stdout
+    )
+
+    logged = uv_log.read_text(encoding="utf-8")
+    assert "CMD=python install 3.15" in logged
+    assert f"ENV={project / '.uv-python'}|automatic|only-managed|1" in logged
+
+    # Re-running with good uv already in .uv-bin/ must skip curl download.
+    _write_exec(tool_bin / "curl", "#!/bin/sh\necho unexpected-curl >&2\nexit 99\n")
+    res_reuse = _run_sh(
+        script,
+        ["--install-python", "--attach-antigravity"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+    )
+    assert res_reuse.returncode == 0, res_reuse.stderr
+    assert "RUN_OK:run --no-project --python 3.15" in res_reuse.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_hands_off_to_path_python_and_forwards_flags(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+    _write_exec(
+        tool_bin / "python3",
+        "#!/bin/sh\n"
+        'if [ "$1" = "-c" ]; then echo \'3.14.2\'; exit 0; fi\n'
+        "printf 'ENTRY=%s\\n' \"$1\"\n"
+        "shift\n"
+        'for a in "$@"; do printf \'ARG=%s\\n\' "$a"; done\n',
+    )
+
+    res = _run_sh(
+        script,
+        ["--install-python", "--no-reviewer"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+    )
+    assert res.returncode == 0, res.stderr
+    lines = res.stdout.splitlines()
+    assert lines[0] == f"ENTRY={project / 'first_run.py'}"
+    assert lines[1:] == ["ARG=--install-python", "ARG=--no-reviewer"]
+
+
+def _find_powershell() -> str | None:
+    return shutil.which("pwsh") or shutil.which("powershell")
+
+
+def test_bootstrap_ps1_syntax_and_behavior_when_powershell_available(tmp_path: Path) -> None:
+    ps = _find_powershell()
+    if ps is None:
+        pytest.skip("PowerShell (pwsh/powershell) is not installed on this host")
+
+    parse_cmd = (
+        "$errs = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile("
+        f"'{BOOTSTRAP_PS1}', [ref]$null, [ref]$errs); "
+        "if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }"
+    )
+    parsed = subprocess.run(
+        [ps, "-NoProfile", "-Command", parse_cmd], capture_output=True, text=True
+    )
+    assert parsed.returncode == 0, parsed.stderr
+
+    # Behavioral check on Windows / PowerShell hosts: --python missing value -> exit 2.
+    project = tmp_path / "ps-proj"
+    project.mkdir()
+    ps_copy = project / "bootstrap.ps1"
+    shutil.copyfile(BOOTSTRAP_PS1, ps_copy)
+    flag_err = subprocess.run(
+        [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_copy), "--python"],
+        cwd=str(project),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert flag_err.returncode == 2
+    assert json.loads(flag_err.stdout)["reason"] == "python_flag_missing"
+
+    # Existing .venv\Scripts\python.exe is only executable natively on Windows.
+    if os.name == "nt":
+        assert re.search(r"bootstrap\.ps1", ps_copy.name) is not None
