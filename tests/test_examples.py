@@ -144,6 +144,7 @@ def test_vendored_example_runs_on_real_python_39(tmp_path: Path) -> None:
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     env.pop("EXAMPLE_MCP_INTERPRETER", None)
     env.pop("_MCP_BOOTSTRAP_HANDED_OFF", None)
+    env.pop("MCP_BOOTSTRAP_STARTER", None)
 
     first = subprocess.run(
         [python39, str(project / "first_run.py")],
@@ -160,7 +161,8 @@ def test_vendored_example_runs_on_real_python_39(tmp_path: Path) -> None:
     assert report["found"].startswith("3.9.")
     assert report["required"] == ">=3.12"
     assert report["needs_consent"] is True
-    assert report["next"] == "python first_run.py --install-python"
+    expected_py = "python" if os.name == "nt" else "python3"
+    assert report["next"] == f"{expected_py} first_run.py --install-python"
 
     upgraded = subprocess.run(
         [python39, str(project / "first_run.py"), "--install-python", "--hello"],

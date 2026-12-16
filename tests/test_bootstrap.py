@@ -231,10 +231,12 @@ def test_running_interpreter_without_the_app_asks_to_repair(
     )
 
     report = json.loads(capsys.readouterr().out)
+    expected_py = "python" if os.name == "nt" else "python3"
     assert code == 6
     assert report["reason"] == "needs_install"
     assert report["card"] == REPAIR_CARD
     assert report["interpreter"] == sys.executable
+    assert report["next"] == f"{expected_py} first_run.py --install-python"
     assert execs.calls == []
 
 
@@ -366,7 +368,8 @@ def test_below_floor_without_consent_stops_before_any_subprocess(
     assert report["required"] == ">=3.12"
     assert report["needs_consent"] is True
     assert report["card"] == CARD
-    assert report["next"] == "python first_run.py --install-python"
+    expected_py = "python" if os.name == "nt" else "python3"
+    assert report["next"] == f"{expected_py} first_run.py --install-python"
     assert execs.calls == []
     assert runs.calls == []
 
@@ -1148,7 +1151,8 @@ def test_existing_good_venv_with_missing_module_needs_repair_consent(
     assert report["app"] == "example-mcp"
     assert report["interpreter"] == str(python)
     assert report["card"] == spec.repair_card
-    assert report["next"] == "python first_run.py --install-python"
+    expected_py = "python" if os.name == "nt" else "python3"
+    assert report["next"] == f"{expected_py} first_run.py --install-python"
     assert execs.calls == []
 
 
@@ -2163,3 +2167,253 @@ def test_musl_linux_returns_needs_uv_when_uv_missing(tmp_path: Path) -> None:
     assert code == 4
     assert host.reports[0]["reason"] == "needs_uv"
     assert host.reports[0]["tip"] == core.UV_INSTALL
+
+
+def _run_next_scenario(
+    tmp_path: Path,
+    scenario: str,
+    *,
+    is_windows: bool,
+    env: dict[str, str] | None = None,
+    executable: str = "/custom/bin/python-3.9",
+    entrypoint: str = "first_run.py",
+    uv: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    spec = _spec(entrypoint=entrypoint)
+    host_env = dict(env) if env is not None else {}
+    if scenario == "python_too_old":
+        host = FakeHost(
+            env=host_env,
+            executable=executable,
+            is_windows=is_windows,
+            platform_key=None,
+            current=(3, 11, 13),
+            probe=lambda _exe: None,
+        )
+    elif scenario == "needs_install_running":
+        host = FakeHost(
+            env=host_env,
+            executable=executable,
+            is_windows=is_windows,
+            platform_key=None,
+            current=(3, 14, 10),
+            run=ScriptedRunner([1]),
+            probe=lambda _exe: None,
+        )
+    elif scenario == "needs_install_repair":
+        host = FakeHost(
+            env=host_env,
+            executable=executable,
+            is_windows=is_windows,
+            platform_key=None,
+            current=(3, 11, 13),
+            run=RunRecorder(failures={"example_mcp"}),
+            probe=lambda _exe: (3, 15, 2),
+        )
+        _fake_venv(tmp_path, spec, host=host)
+    else:
+        raise AssertionError(f"unexpected scenario: {scenario}")
+
+    code = bootstrap([], tmp_path, spec, uv=uv, _host=host)
+    return code, host.reports[0]
+
+
+@pytest.mark.parametrize("is_windows", [False, True])
+@pytest.mark.parametrize(
+    ("scenario", "expected_code", "expected_reason"),
+    [
+        ("python_too_old", 3, "python_too_old"),
+        ("needs_install_running", 6, "needs_install"),
+        ("needs_install_repair", 6, "needs_install"),
+    ],
+)
+def test_next_command_direct_python_fallback_respects_host_os_and_overrides(
+    tmp_path: Path,
+    is_windows: bool,
+    scenario: str,
+    expected_code: int,
+    expected_reason: str,
+) -> None:
+    """Direct-Python fallback uses python3 on POSIX and python on Windows, even with uv= override."""
+
+    assert core._RealHost().is_windows is (os.name == "nt")
+    expected_py = "python" if is_windows else "python3"
+
+    code, report = _run_next_scenario(
+        tmp_path,
+        scenario,
+        is_windows=is_windows,
+        entrypoint="scripts/setup.py",
+        uv="/fake/uv",
+    )
+
+    assert code == expected_code
+    assert report["reason"] == expected_reason
+    assert report["next"] == f"{expected_py} scripts/setup.py --install-python"
+
+
+@pytest.mark.parametrize(
+    ("starter_env", "starter_file", "expected_next"),
+    [
+        ("sh", "bootstrap.sh", "./bootstrap.sh --install-python"),
+        (" sh ", "bootstrap.sh", "./bootstrap.sh --install-python"),
+        (
+            "ps1",
+            "bootstrap.ps1",
+            "powershell -NoProfile -ExecutionPolicy Bypass -File .\\bootstrap.ps1 --install-python",
+        ),
+        (
+            " ps1 ",
+            "bootstrap.ps1",
+            "powershell -NoProfile -ExecutionPolicy Bypass -File .\\bootstrap.ps1 --install-python",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("scenario", "expected_code"),
+    [
+        ("python_too_old", 3),
+        ("needs_install_running", 6),
+        ("needs_install_repair", 6),
+    ],
+)
+def test_next_command_propagates_allowlisted_starter_when_root_file_exists(
+    tmp_path: Path,
+    starter_env: str,
+    starter_file: str,
+    expected_next: str,
+    scenario: str,
+    expected_code: int,
+) -> None:
+    """Allowlisted MCP_BOOTSTRAP_STARTER emits starter next command when verified at root."""
+
+    (tmp_path / starter_file).write_text("# starter\n", encoding="utf-8", newline="\n")
+
+    code, report = _run_next_scenario(
+        tmp_path,
+        scenario,
+        is_windows=(starter_file == "bootstrap.ps1"),
+        env={"MCP_BOOTSTRAP_STARTER": starter_env},
+    )
+
+    assert code == expected_code
+    assert report["next"] == expected_next
+
+
+@pytest.mark.parametrize("is_windows", [False, True])
+@pytest.mark.parametrize(
+    ("starter_env", "create_other_starter", "create_dir_instead"),
+    [
+        ("sh", False, False),
+        ("sh", True, False),
+        ("sh", False, True),
+        ("ps1", False, False),
+        ("ps1", True, False),
+        ("ps1", False, True),
+    ],
+)
+def test_next_command_falls_back_when_starter_file_missing_or_directory(
+    tmp_path: Path,
+    is_windows: bool,
+    starter_env: str,
+    create_other_starter: bool,
+    create_dir_instead: bool,
+) -> None:
+    """Missing starter file (or a directory at that name) falls back to direct Python."""
+
+    wanted = "bootstrap.sh" if starter_env == "sh" else "bootstrap.ps1"
+    other = "bootstrap.ps1" if starter_env == "sh" else "bootstrap.sh"
+
+    expected_py = "python" if is_windows else "python3"
+    for scenario, expected_code in (
+        ("python_too_old", 3),
+        ("needs_install_running", 6),
+        ("needs_install_repair", 6),
+    ):
+        proj = tmp_path / scenario
+        proj.mkdir()
+        if create_dir_instead:
+            (proj / wanted).mkdir()
+        if create_other_starter:
+            (proj / other).write_text("# other starter\n", encoding="utf-8", newline="\n")
+        code, report = _run_next_scenario(
+            proj,
+            scenario,
+            is_windows=is_windows,
+            env={"MCP_BOOTSTRAP_STARTER": starter_env},
+        )
+        assert code == expected_code
+        assert report["next"] == f"{expected_py} first_run.py --install-python"
+
+
+@pytest.mark.parametrize(
+    ("starter_env", "starter_file"),
+    [("sh", "bootstrap.sh"), ("ps1", "bootstrap.ps1")],
+)
+def test_next_command_ignores_dangling_starter_symlink(
+    tmp_path: Path, starter_env: str, starter_file: str
+) -> None:
+    """A dangling starter symlink at root must not satisfy the root-file check."""
+
+    link = tmp_path / starter_file
+    try:
+        link.symlink_to(tmp_path / "missing-target")
+    except OSError:
+        pytest.skip("symlinks are unavailable in this environment")
+
+    code, report = _run_next_scenario(
+        tmp_path,
+        "python_too_old",
+        is_windows=False,
+        env={"MCP_BOOTSTRAP_STARTER": starter_env},
+    )
+    assert code == 3
+    assert report["next"] == "python3 first_run.py --install-python"
+
+
+@pytest.mark.parametrize(
+    "bad_starter",
+    [
+        "",
+        "   ",
+        "sh; rm -rf /",
+        "ps1 && calc",
+        "cmd",
+        "bash",
+        "PS1",
+        "SH",
+        "../bootstrap.sh",
+    ],
+)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_next_command_ignores_untrusted_starter_values_and_never_interpolates(
+    tmp_path: Path, bad_starter: str, is_windows: bool
+) -> None:
+    """Untrusted MCP_BOOTSTRAP_STARTER values and host.executable never enter report['next']."""
+
+    (tmp_path / "bootstrap.sh").write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+    (tmp_path / "bootstrap.ps1").write_text("# ps1\n", encoding="utf-8", newline="\n")
+    expected_py = "python" if is_windows else "python3"
+    weird_exe = "/untrusted/executable/python3.9-custom"
+
+    for scenario, expected_code in (
+        ("python_too_old", 3),
+        ("needs_install_running", 6),
+        ("needs_install_repair", 6),
+    ):
+        proj = tmp_path / scenario
+        proj.mkdir()
+        (proj / "bootstrap.sh").write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+        (proj / "bootstrap.ps1").write_text("# ps1\n", encoding="utf-8", newline="\n")
+        code, report = _run_next_scenario(
+            proj,
+            scenario,
+            is_windows=is_windows,
+            env={"MCP_BOOTSTRAP_STARTER": bad_starter},
+            executable=weird_exe,
+        )
+        assert code == expected_code
+        assert report["next"] == f"{expected_py} first_run.py --install-python"
+        assert weird_exe not in report["next"]
+        if bad_starter.strip():
+            assert bad_starter.strip() not in report["next"]

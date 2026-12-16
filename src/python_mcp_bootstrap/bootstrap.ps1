@@ -68,7 +68,7 @@ function Emit-ConsentReport([string]$Reason, [object]$FoundVersion, [bool]$IsOve
             pin           = $PIN
             needs_consent = $true
             card          = $CARD
-            next          = ".\bootstrap.ps1 --install-python"
+            next          = "powershell -NoProfile -ExecutionPolicy Bypass -File .\bootstrap.ps1 --install-python"
         }
     }
 }
@@ -263,11 +263,14 @@ if ($ExpectPythonVal) {
 $EntrypointPath = Join-Path $ROOT $ENTRYPOINT
 
 function Invoke-PythonHandoff([string]$PyExe) {
+    $prevStarter = $env:MCP_BOOTSTRAP_STARTER
     Push-Location $ROOT
     try {
+        $env:MCP_BOOTSTRAP_STARTER = "ps1"
         & $PyExe $EntrypointPath @RawArgs
         exit $LASTEXITCODE
     } finally {
+        $env:MCP_BOOTSTRAP_STARTER = $prevStarter
         Pop-Location
     }
 }
@@ -576,10 +579,13 @@ try {
     exit 5
 }
 
+$prevStarter = $env:MCP_BOOTSTRAP_STARTER
 Push-Location $ROOT
 try {
+    $env:MCP_BOOTSTRAP_STARTER = "ps1"
     & $GoodUv run --no-project --python $PIN $EntrypointPath @RawArgs
     exit $LASTEXITCODE
 } finally {
+    $env:MCP_BOOTSTRAP_STARTER = $prevStarter
     Pop-Location
 }
