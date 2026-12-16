@@ -71,23 +71,35 @@ package at the project root therefore cannot hide a missing install.
 
 After explicit consent, `provision()` runs in this order:
 
-1. Resolve `uv` (checking `root / spec.uv_bin_dir`, `PATH`, and user-local install directories, preferring a candidate at or above `UV_MIN_FOR_PIN`). If `uv` is missing (or older than `UV_MIN_FOR_PIN` when `spec.pin` is at or above default `PIN`):
-   - When `spec.download_uv` is `True`, `MCP_BOOTSTRAP_NO_UV_DOWNLOAD` is not set to a truthy value (`1`/`true`/`yes`), and the host platform/architecture is in the pinned `UV_SHA256` manifest, download the pinned `uv` release archive over HTTPS, verify its SHA-256 against the embedded digest, and extract only `uv` / `uv.exe` safely (rejecting path traversal and symlinks) into `root / spec.uv_bin_dir`.
-   - Otherwise, if no `uv` exists, return `needs_uv` (exit `4`) with the official install tip. If a download or checksum verification fails, return `provision_failed` (exit `5`).
-2. If a `.venv` exists, probe it:
+1. If a `.venv` exists, probe it:
    - meets the floor and passes `verify_import` (when configured) — reuse it:
      no download, no new venv, and no pin write;
    - meets the floor but is missing the app/module — repair it in place
      instead of moving it aside (skip step 4 and run steps 5–7 into the
      existing venv);
-   - interpreter too old or a non-venv `.venv` directory — move it aside to
-     `.venv.previous[-N]` (never deleted); a lock or OS error returns
-     `venv_locked` (exit `5`).
-3. When `build_requirements` or `requirements` is non-empty, verify every listed
-   file exists inside the project before moving `.venv` or starting any
-   subprocess; a missing `build_requirements` file returns
+   - interpreter too old or a non-venv `.venv` directory — prepare to move it
+     aside after step 2 passes.
+2. When `build_requirements` or `requirements` is non-empty, verify every listed
+   file exists inside the project before downloading `uv`, moving `.venv`, or
+   starting any subprocess; a missing `build_requirements` file returns
    `build_requirements_failed` (exit `5`), and a missing `requirements` file
    returns `runtime_requirements_failed` (exit `5`).
+3. Resolve `uv` (checking `root / spec.uv_bin_dir`, `PATH`, and user-local
+   install directories, preferring a candidate at or above `UV_MIN_FOR_PIN`). If
+   `uv` is missing (or older than `UV_MIN_FOR_PIN` when `spec.pin` is at or
+   above default `PIN`):
+   - When `spec.download_uv` is `True`, `MCP_BOOTSTRAP_NO_UV_DOWNLOAD` is not set
+     to a truthy value (`1`/`true`/`yes`), and the host platform/architecture is
+     in the pinned `UV_SHA256` manifest, download the pinned `uv` release archive
+     over HTTPS, verify its SHA-256 against the embedded digest, and extract
+     only `uv` / `uv.exe` safely (rejecting path traversal and symlinks) into
+     `root / spec.uv_bin_dir`.
+   - Otherwise, if no `uv` exists, return `needs_uv` (exit `4`) with the
+     official install tip. If a download or checksum verification fails, return
+     `provision_failed` (exit `5`).
+   If `.venv` needed replacement in step 1, move it aside now to
+   `.venv.previous[-N]` (never deleted); a lock or OS error returns
+   `venv_locked` (exit `5`).
 4. When the venv must be (re)built, run `uv python install <pin>` and then
    `uv venv .venv --python <pin>` (without `--seed`, so unpinned/unhashed
    `pip` is not downloaded from PyPI), with `UV_PYTHON_INSTALL_DIR` set to

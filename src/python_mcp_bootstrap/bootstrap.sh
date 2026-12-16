@@ -83,26 +83,91 @@ emit_consent_report() {
 
 redact_text() {
     printf '%s' "$1" | awk '
-        BEGIN { ORS = "" }
+        function has_word_boundary(str, pos, ch) {
+            if (pos <= 1) return 1
+            ch = substr(str, pos - 1, 1)
+            return (ch !~ /[A-Za-z0-9_-]/)
+        }
+        function mask_with_prefix(line, pat, prefix_pat, check_boundary,    low, out, rest, matched, kept, rem, adv) {
+            out = ""
+            rest = line
+            while (length(rest) > 0) {
+                low = tolower(rest)
+                if (!match(low, pat)) break
+                if (check_boundary && !has_word_boundary(rest, RSTART)) {
+                    adv = RSTART
+                    out = out substr(rest, 1, adv)
+                    rest = substr(rest, adv + 1)
+                    continue
+                }
+                out = out substr(rest, 1, RSTART - 1)
+                matched = substr(rest, RSTART, RLENGTH)
+                rem = substr(rest, RSTART + RLENGTH)
+                low_m = tolower(matched)
+                if (match(low_m, prefix_pat)) {
+                    kept = substr(matched, 1, RLENGTH)
+                } else {
+                    kept = ""
+                }
+                out = out kept "***"
+                rest = rem
+            }
+            return out rest
+        }
+        function mask_urls(line,    out, rest, matched, scheme_len) {
+            out = ""
+            rest = line
+            while (length(rest) > 0) {
+                if (!match(rest, /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^[:space:]]*@/)) break
+                out = out substr(rest, 1, RSTART - 1)
+                matched = substr(rest, RSTART, RLENGTH)
+                rest = substr(rest, RSTART + RLENGTH)
+                scheme_len = index(matched, "://") + 2
+                out = out substr(matched, 1, scheme_len) "***@"
+            }
+            return out rest
+        }
+        BEGIN {
+            ORS = ""
+            QV = "(\\\\\"(\\\\\\\\\\\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\])*\\\\\"|\"(\\\\.|[^\"\\\\])*\"|'\''(\\\\.|[^'\''\\\\])*'\'')"
+            STEM = "(tokens?|api[_-]?keys?|passwords?|passwd|secrets?|private[_-]?keys?|access[_-]?keys?)"
+            SV = "(" QV "|\\[[^\\]]*\\]|[^[:space:]]+)"
+
+            P_AUTH_Q = "(\\\\[\"'\'']|[\"'\''])?((proxy-)?authorization|(set-)?cookie)(\\\\[\"'\'']|[\"'\''])?[[:space:]]*[:=][[:space:]]*" QV
+            K_AUTH_Q = "(\\\\[\"'\'']|[\"'\''])?((proxy-)?authorization|(set-)?cookie)(\\\\[\"'\'']|[\"'\''])?[[:space:]]*[:=][[:space:]]*"
+
+            P_AUTH_L = "(proxy-)?authorization[[:space:]]*:[[:space:]]*((basic|bearer|token|digest|negotiate|ntlm|oauth|apikey|aws4-hmac-sha256)[[:space:]]+)?[^\r\n]+"
+            K_AUTH_L = "(proxy-)?authorization[[:space:]]*:[[:space:]]*((basic|bearer|token|digest|negotiate|ntlm|oauth|apikey|aws4-hmac-sha256)[[:space:]]+)?"
+
+            P_COOKIE_L = "(set-)?cookie[[:space:]]*:[[:space:]]*[^\r\n]+"
+            K_COOKIE_L = "(set-)?cookie[[:space:]]*:[[:space:]]*"
+
+            P_BEARER = "bearer[[:space:]]+(" QV "|[a-z0-9._~+/=-]{8,})"
+            K_BEARER = "bearer[[:space:]]+"
+
+            P_FIELD = "(\\\\[\"'\'']|[\"'\''])?[a-z0-9_-]*" STEM "[a-z0-9_-]*(\\\\[\"'\'']|[\"'\''])?[[:space:]]*[=:][[:space:]]*" SV
+            K_FIELD = "(\\\\[\"'\'']|[\"'\''])?[a-z0-9_-]*" STEM "[a-z0-9_-]*(\\\\[\"'\'']|[\"'\''])?[[:space:]]*[=:][[:space:]]*"
+
+            P_FLAG = "--[a-z0-9_-]*" STEM "[a-z0-9_-]*[[:space:]]+" SV
+            K_FLAG = "--[a-z0-9_-]*" STEM "[a-z0-9_-]*[[:space:]]+"
+
+            P_SPACE = "(password|passwd|api[_-]?key|access[_-]?key|private[_-]?key)[[:space:]]+(" QV "|[^=:[:space:]][^[:space:]]*)"
+            K_SPACE = "(password|passwd|api[_-]?key|access[_-]?key|private[_-]?key)[[:space:]]+"
+        }
         {
             if (NR > 1) printf "\n"
             line = $0
-            # Mask URL userinfo greedily up to the final @ before the host.
-            while (match(line, /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^[:space:]]*@/)) {
-                prefix = substr(line, 1, RSTART - 1)
-                matched = substr(line, RSTART, RLENGTH)
-                rest = substr(line, RSTART + RLENGTH)
-                sub(/:\/\/.*/, "://***@", matched)
-                if (matched == substr(line, RSTART, RLENGTH)) break
-                line = prefix matched rest
-            }
+            line = mask_urls(line)
+            line = mask_with_prefix(line, P_AUTH_Q, K_AUTH_Q, 1)
+            line = mask_with_prefix(line, P_AUTH_L, K_AUTH_L, 1)
+            line = mask_with_prefix(line, P_COOKIE_L, K_COOKIE_L, 1)
+            line = mask_with_prefix(line, P_BEARER, K_BEARER, 1)
+            line = mask_with_prefix(line, P_FIELD, K_FIELD, 1)
+            line = mask_with_prefix(line, P_FLAG, K_FLAG, 1)
+            line = mask_with_prefix(line, P_SPACE, K_SPACE, 1)
             printf "%s", line
         }
-    ' | sed -E \
-        -e 's/([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]|[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee])[[:space:]]*:[[:space:]]*[^[:space:]].*/\1: ***/g' \
-        -e 's/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[A-Za-z0-9._~+\/=-]{8,})/\1***/g' \
-        -e 's/([A-Za-z0-9_-]*([Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[A-Za-z0-9_-]*"?[[:space:]]*[=:][[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)/\1***/g' \
-        -e 's/(--[A-Za-z0-9_-]*([Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[A-Za-z0-9_-]*[[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)/\1***/g'
+    '
 }
 
 emit_error_report() {

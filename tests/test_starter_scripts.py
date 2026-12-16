@@ -587,8 +587,14 @@ def test_bootstrap_sh_redacts_credentials_in_error_details(tmp_path: Path) -> No
         'if [ "$1" = "--version" ]; then echo \'uv 0.13.7\'; exit 0; fi\n'
         'if [ "$1" = "python" ] && [ "$2" = "find" ]; then exit 1; fi\n'
         'if [ "$1" = "python" ] && [ "$2" = "install" ]; then\n'
-        "  echo 'https://user:p@ssword@proxy.example:8443' >&2\n"
+        "  echo 'https://user:p@ssword@proxy.example:8443 https://u2:second_pw@b.example' >&2\n"
         "  echo 'Authorization: Bearer tok_supersecret_99' >&2\n"
+        '  echo \'{"Cookie": "session=sess_secret"}\' >&2\n'
+        '  echo \'{"Authorization": "Basic dXNlcjpwYXNz"}\' >&2\n'
+        '  echo \'{\\"Authorization\\": \\"Basic ZGVmYXVsdA==\\"}\' >&2\n'
+        "  echo \"{'api_key': 'dict_secret_val'}\" >&2\n"
+        '  echo \'{\\"token\\": \\"escaped_secret value\\"}\' >&2\n'
+        '  echo \'{"tokens": ["t1", "t2"]}\' >&2\n'
         "  echo 'api_key=my_secret_api_key_value' >&2\n"
         "  exit 1\n"
         "fi\n"
@@ -599,9 +605,21 @@ def test_bootstrap_sh_redacts_credentials_in_error_details(tmp_path: Path) -> No
     assert res.returncode == 5
     report = json.loads(res.stdout)
     detail = report["detail"]
-    for secret in ("p@ssword", "tok_supersecret_99", "my_secret_api_key_value"):
+    for secret in (
+        "p@ssword",
+        "second_pw",
+        "tok_supersecret_99",
+        "sess_secret",
+        "dXNlcjpwYXNz",
+        "ZGVmYXVsdA==",
+        "dict_secret_val",
+        "escaped_secret value",
+        "t1",
+        "t2",
+        "my_secret_api_key_value",
+    ):
         assert secret not in detail
-    assert "https://***@proxy.example:8443" in detail
+    assert "https://***@proxy.example:8443 https://***@b.example" in detail
     assert "***" in detail
 
 

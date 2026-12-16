@@ -72,13 +72,18 @@ function Emit-ConsentReport([string]$Reason, [object]$FoundVersion, [bool]$IsOve
 
 function Redact-Text([string]$Text) {
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $qv = '(?:\\"(?:\\\\\\"|\\\\|\\[^"\\]|[^"\\])*\\"|"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*'')'
+    $sv = "(?:$qv|\[[^\]\r\n]*\]|\S+)"
+    $stem = '(?:tokens?|api[_-]?keys?|passwords?|passwd|secrets?|private[_-]?keys?|access[_-]?keys?)'
     $r = $Text
     $r = [regex]::Replace($r, '([A-Za-z][A-Za-z0-9+.-]*://)\S*@', '${1}***@')
+    $r = [regex]::Replace($r, "(?i)((?:\\?[""'])?(?<![A-Za-z0-9_-])(?:(?:proxy-)?authorization|(?:set-)?cookie)(?![A-Za-z0-9_-])(?:\\?[""'])?\s*[:=]\s*)$qv", '${1}***')
     $r = [regex]::Replace($r, '(?i)(?<![A-Za-z0-9_-])((?:proxy-)?authorization\s*:\s*(?:(?:basic|bearer|token|digest|negotiate|ntlm|oauth|apikey|aws4-hmac-sha256)[ \t]+)?)[^\r\n]+', '${1}***')
     $r = [regex]::Replace($r, '(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie\s*:\s*)[^\r\n]+', '${1}***')
-    $r = [regex]::Replace($r, '(?i)\b(bearer[ \t]+)(?:"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|[A-Za-z0-9._~+/=-]{8,})', '${1}***')
-    $r = [regex]::Replace($r, '(?i)((?:\\?["''])?(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:tokens?|api[_-]?keys?|passwords?|passwd|secrets?|private[_-]?keys?|access[_-]?keys?)[A-Za-z0-9_-]*(?:\\?["''])?\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|\[[^\]\r\n]*\]|\S+)', '${1}***')
-    $r = [regex]::Replace($r, '(?i)((?<![A-Za-z0-9_-])--[A-Za-z0-9_-]*(?:tokens?|api[_-]?keys?|passwords?|passwd|secrets?|private[_-]?keys?|access[_-]?keys?)[A-Za-z0-9_-]*[ \t]+)(?:"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|\S+)', '${1}***')
+    $r = [regex]::Replace($r, "(?i)\b(bearer[ \t]+)(?:$qv|[A-Za-z0-9._~+/=-]{8,})", '${1}***')
+    $r = [regex]::Replace($r, "(?i)((?:\\?[""'])?(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*$stem[A-Za-z0-9_-]*(?:\\?[""'])?)(\s*[=:]\s*)$sv", '${1}${2}***')
+    $r = [regex]::Replace($r, "(?i)((?<![A-Za-z0-9_-])--[A-Za-z0-9_-]*$stem[A-Za-z0-9_-]*)([ \t]+)$sv", '${1}${2}***')
+    $r = [regex]::Replace($r, "(?i)((?<![A-Za-z0-9_-])(?:password|passwd|api[_-]?key|access[_-]?key|private[_-]?key)(?![A-Za-z0-9_-]))([ \t]+)(?![=:])(?:$qv|\S+)", '${1}${2}***')
     if ($r.Length -gt 2000) {
         $r = $r.Substring($r.Length - 2000)
     }
