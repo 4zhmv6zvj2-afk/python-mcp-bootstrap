@@ -29,6 +29,8 @@ _SYSTEM_TOOLS = (
     "cp",
     "dirname",
     "find",
+    "gunzip",
+    "gzip",
     "head",
     "mkdir",
     "mktemp",

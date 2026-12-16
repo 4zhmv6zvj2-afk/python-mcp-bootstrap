@@ -29,7 +29,7 @@ UV_SHA256_LINUX_AARCH64="71279f8d3c67241e807b9d8db872d1bf541579fb9f08b7d1eb16821
 UV_INSTALL_TIP="uv is not installed. Install it from the official instructions, then re-run with --install-python: https://docs.astral.sh/uv/getting-started/installation/"
 CARD="Set up needs a project-local Python ${PIN} on this computer (one-time download). Your system Python is not changed; a mismatched .venv is moved aside. Continue?"
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 ROOT="${MCP_BOOTSTRAP_ROOT:-$SCRIPT_DIR}"
 TMP_WORKDIR=""
 
@@ -129,7 +129,7 @@ redact_text() {
         }
         BEGIN {
             ORS = ""
-            QV = "(\\\\\"(\\\\\\\\\\\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\])*\\\\\"|\"(\\\\.|[^\"\\\\])*\"|'\''(\\\\.|[^'\''\\\\])*'\'')"
+            QV = "(\\\\\"(\\\\\\\\\\\\\"|\\\\\\\\|\\\\[^\"\\\\]|[^\"\\\\])*\\\\\"|\"(\\\\.|[^\"\\\\])*\"|'\''(\\\\.|[^'\''\\\\])*'\'')"
             STEM = "(tokens?|api[_-]?keys?|passwords?|passwd|secrets?|private[_-]?keys?|access[_-]?keys?)"
             SV = "(" QV "|\\[[^\\]]*\\]|[^[:space:]]+)"
 
@@ -266,7 +266,10 @@ parse_final_version() {
     fi
     old_ifs="$IFS"
     IFS='.'
+    set -f
+    # shellcheck disable=SC2086
     set -- $core_part
+    set +f
     IFS="$old_ifs"
     major="${1:-0}"
     minor="${2:-0}"
@@ -279,11 +282,15 @@ ver_ge() {
     v2="$2"
     old_ifs="$IFS"
     IFS='.'
+    set -f
+    # shellcheck disable=SC2086
     set -- $v1
     a1="${1:-0}"
     a2="${2:-0}"
     a3="${3:-0}"
+    # shellcheck disable=SC2086
     set -- $v2
+    set +f
     b1="${1:-0}"
     b2="${2:-0}"
     b3="${3:-0}"
@@ -342,7 +349,7 @@ is_blocked_xcode_stub() {
                 base="$cur"
                 ;;
         esac
-        canon_dir=$(CDPATH= cd -- "$parent" 2>/dev/null && pwd -P) || return 0
+        canon_dir=$(CDPATH='' cd -- "$parent" 2>/dev/null && pwd -P) || return 0
         if [ "$canon_dir" = "/" ]; then
             canon="/$base"
         else
