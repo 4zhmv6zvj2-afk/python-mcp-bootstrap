@@ -10,17 +10,26 @@ A consumer may raise ``BootstrapSpec.required`` to ask for a newer floor.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import io
 import json
 import keyword
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
 from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
-from pathlib import Path, PureWindowsPath
-from typing import Any, Protocol, cast
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import IO, Any, Protocol, cast
 
 Version = tuple[int, int, int]
 Main = Callable[[list[str]], int]
@@ -34,7 +43,38 @@ PIN = "3.15"
 UV_MIN_FOR_PIN: Version = (0, 13, 0)
 VENV_DIR = ".venv"
 PYTHON_DIR = ".uv-python"
+UV_BIN_DIR = ".uv-bin"
 PIN_FILE = ".python-version"
+UV_VERSION = "0.13.7"
+UV_DOWNLOAD_BASE = "https://github.com/astral-sh/uv/releases/download"
+UV_SHA256: dict[str, tuple[str, str]] = {
+    "darwin-arm64": (
+        "uv-aarch64-apple-darwin.tar.gz",
+        "81b811b57e4624df7ed3aac148e0359100d9962f3d9dce00aec533dc2e086731",
+    ),
+    "darwin-x86_64": (
+        "uv-x86_64-apple-darwin.tar.gz",
+        "20c47e4c1f630b8abaff8c291fa9b9aa300fef92c4fbff95adf198b55287cda7",
+    ),
+    "linux-x86_64": (
+        "uv-x86_64-unknown-linux-gnu.tar.gz",
+        "c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83",
+    ),
+    "linux-aarch64": (
+        "uv-aarch64-unknown-linux-gnu.tar.gz",
+        "71279f8d3c67241e807b9d8db872d1bf541579fb9f08b7d1eb1682196d1e57dc",
+    ),
+    "windows-x86_64": (
+        "uv-x86_64-pc-windows-msvc.zip",
+        "0cdc5b38fe5a8168ed6a25814f5ba43c21d313dd3187314fccb37b7cec46e021",
+    ),
+    "windows-arm64": (
+        "uv-aarch64-pc-windows-msvc.zip",
+        "505d9e65e7692bac3ddf98c66754aa26c5050c409c184af30a881a0a72cc85e3",
+    ),
+}
+_MAX_UV_ARCHIVE_BYTES = 128 * 1024 * 1024
+_NO_UV_DOWNLOAD_ENV = "MCP_BOOTSTRAP_NO_UV_DOWNLOAD"
 UV_INSTALL = (
     "uv is not installed. Install it from the official instructions, then "
     "re-run with --install-python: "
@@ -72,6 +112,8 @@ class BootstrapSpec:
     pin_file: str = PIN_FILE
     uv_install: str = UV_INSTALL
     repair_card: str = REPAIR_CARD
+    uv_bin_dir: str = UV_BIN_DIR
+    download_uv: bool = True
 
     def __post_init__(self) -> None:
         if not self.app.strip():
@@ -80,15 +122,23 @@ class BootstrapSpec:
             raise ValueError("entrypoint must not be empty")
         if not self.env_var.strip():
             raise ValueError("env_var must not be empty")
-        if not self.venv_dir.strip() or not self.python_dir.strip() or not self.pin_file.strip():
-            raise ValueError("venv_dir, python_dir, and pin_file must not be empty")
+        if (
+            not self.venv_dir.strip()
+            or not self.python_dir.strip()
+            or not self.pin_file.strip()
+            or not self.uv_bin_dir.strip()
+        ):
+            raise ValueError("venv_dir, python_dir, pin_file, and uv_bin_dir must not be empty")
         for field, value in (
             ("entrypoint", self.entrypoint),
             ("venv_dir", self.venv_dir),
             ("python_dir", self.python_dir),
             ("pin_file", self.pin_file),
+            ("uv_bin_dir", self.uv_bin_dir),
         ):
             _require_project_path(field, value)
+        if not isinstance(self.download_uv, bool):
+            raise ValueError("download_uv must be a bool")
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.env_var) is None:
             raise ValueError(f"env_var is not a valid environment name: {self.env_var!r}")
         object.__setattr__(self, "required", _spec_required(self.required))
@@ -332,37 +382,80 @@ def venv_python(root: Path, venv_dir: str = VENV_DIR) -> Path:
     return _venv_python_for_platform(root, venv_dir, is_windows=os.name == "nt")
 
 
-def find_uv() -> str | None:
-    """Find uv without installing or downloading anything."""
+def _uv_executable_candidates(root: Path | None, uv_bin_dir: str) -> list[str]:
+    is_windows = os.name == "nt"
+    exe_name = "uv.exe" if is_windows else "uv"
+    candidates: list[str] = []
+    seen: set[str] = set()
 
-    found = shutil.which("uv")
-    if found:
-        return found
+    def add(path: str | Path | None) -> None:
+        if not path:
+            return
+        text = str(path)
+        if text not in seen:
+            seen.add(text)
+            candidates.append(text)
+
+    if root is not None:
+        local_uv = Path(root) / uv_bin_dir / exe_name
+        if local_uv.is_file() and os.access(local_uv, os.X_OK):
+            add(local_uv)
+
+    which_uv = shutil.which("uv")
+    if which_uv:
+        add(which_uv)
 
     home = Path.home()
-    if os.name == "nt":
-        candidates = [
+    fallback_paths: list[Path]
+    if is_windows:
+        fallback_paths = [
             home / ".local" / "bin" / "uv.exe",
             home / ".cargo" / "bin" / "uv.exe",
         ]
         local = os.environ.get("LOCALAPPDATA")
         if local:
-            candidates.extend(
+            fallback_paths.extend(
                 [
                     Path(local) / "uv" / "uv.exe",
                     Path(local) / "Microsoft" / "WinGet" / "Links" / "uv.exe",
                 ]
             )
     else:
-        candidates = [
+        fallback_paths = [
             home / ".local" / "bin" / "uv",
             home / ".cargo" / "bin" / "uv",
         ]
 
-    for candidate in candidates:
+    for candidate in fallback_paths:
         if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
+            add(candidate)
+
+    return candidates
+
+
+def find_uv(
+    root: Path | None = None,
+    *,
+    uv_bin_dir: str = UV_BIN_DIR,
+    min_version: Version | None = UV_MIN_FOR_PIN,
+) -> str | None:
+    """Find uv without installing or downloading anything.
+
+    Checks ``root / uv_bin_dir``, ``PATH``, and standard user-local install
+    directories.  When multiple executables exist and ``min_version`` is set,
+    prefers the first candidate meeting ``min_version``.
+    """
+
+    candidates = _uv_executable_candidates(root, uv_bin_dir)
+    if not candidates:
+        return None
+    if min_version is None or len(candidates) == 1 or not Path(candidates[0]).is_file():
+        return candidates[0]
+    for candidate in candidates:
+        version = _uv_version(run_command, candidate, Path(candidate).parent, dict(os.environ))
+        if version is not None and version >= min_version:
+            return candidate
+    return candidates[0]
 
 
 _CREDENTIAL_URL = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)\S*@")
@@ -569,6 +662,143 @@ _EXIT_CODES: dict[str | None, int] = {
 }
 
 
+def _current_platform_key() -> str | None:
+    """Return the pinned uv release platform key for the current OS and CPU."""
+
+    plat = str(sys.platform).lower()
+    machine = platform.machine().lower()
+    if plat == "darwin":
+        if machine in {"arm64", "aarch64"}:
+            return "darwin-arm64"
+        if machine in {"x86_64", "amd64"}:
+            return "darwin-x86_64"
+        return None
+    if plat.startswith("linux"):
+        if machine in {"x86_64", "amd64"}:
+            return "linux-x86_64"
+        if machine in {"aarch64", "arm64"}:
+            return "linux-aarch64"
+        return None
+    if plat == "win32":
+        if machine in {"x86_64", "amd64"}:
+            return "windows-x86_64"
+        if machine in {"arm64", "aarch64"}:
+            return "windows-arm64"
+        return None
+    return None
+
+
+def _download_https(url: str, timeout: int) -> bytes:
+    """Download an HTTPS URL into memory up to ``_MAX_UV_ARCHIVE_BYTES``."""
+
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https":
+        raise ValueError(f"refusing non-HTTPS download URL: {url!r}")
+    request = urllib.request.Request(  # noqa: S310
+        url, headers={"User-Agent": "python-mcp-bootstrap"}
+    )
+    chunks: list[bytes] = []
+    total = 0
+    # Scheme is explicitly validated above to be https:// only.
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+        while True:
+            chunk = response.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_UV_ARCHIVE_BYTES:
+                raise ValueError(f"downloaded archive exceeds {_MAX_UV_ARCHIVE_BYTES} bytes limit")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_capped_stream(stream: IO[bytes]) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _MAX_UV_ARCHIVE_BYTES:
+            raise ValueError(f"extracted binary exceeds {_MAX_UV_ARCHIVE_BYTES} bytes limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _extract_tar_uv_bytes(archive_bytes: bytes, binary_name: str) -> bytes:
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tar:
+        matches: list[tarfile.TarInfo] = []
+        for member in tar.getmembers():
+            if _escapes_project(member.name):
+                raise ValueError(f"unsafe archive member path: {member.name!r}")
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise ValueError(f"unsafe archive entry type: {member.name!r}")
+            if member.size < 0 or member.size > _MAX_UV_ARCHIVE_BYTES:
+                raise ValueError(f"archive member exceeds size limit: {member.name!r}")
+            if member.isreg() and PurePosixPath(member.name).name == binary_name:
+                matches.append(member)
+        if len(matches) != 1:
+            raise ValueError(f"expected single {binary_name!r} in archive, found {len(matches)}")
+        extracted = tar.extractfile(matches[0])
+        if extracted is None:
+            raise ValueError(f"unable to read {binary_name!r} from archive")
+        with extracted:
+            return _read_capped_stream(extracted)
+
+
+def _extract_zip_uv_bytes(archive_bytes: bytes, binary_name: str) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(archive_bytes), mode="r") as archive:
+        matches: list[zipfile.ZipInfo] = []
+        for info in archive.infolist():
+            normalized = info.filename.replace("\\", "/")
+            if _escapes_project(normalized):
+                raise ValueError(f"unsafe archive member path: {info.filename!r}")
+            posix_mode = (info.external_attr >> 16) & 0o170000
+            if posix_mode == 0o120000:
+                raise ValueError(f"unsafe symlink entry in archive: {info.filename!r}")
+            if info.file_size > _MAX_UV_ARCHIVE_BYTES:
+                raise ValueError(f"archive member exceeds size limit: {info.filename!r}")
+            if not info.is_dir() and PurePosixPath(normalized).name == binary_name:
+                matches.append(info)
+        if len(matches) != 1:
+            raise ValueError(f"expected single {binary_name!r} in archive, found {len(matches)}")
+        with archive.open(matches[0], mode="r") as extracted:
+            return _read_capped_stream(extracted)
+
+
+def _safe_extract_uv(
+    archive_bytes: bytes,
+    archive_name: str,
+    dest_dir: Path,
+    *,
+    is_windows: bool,
+) -> Path:
+    """Safely validate and extract only ``uv``/``uv.exe`` into ``dest_dir``."""
+
+    binary_name = "uv.exe" if is_windows else "uv"
+    if archive_name.endswith(".tar.gz"):
+        binary_bytes = _extract_tar_uv_bytes(archive_bytes, binary_name)
+    elif archive_name.endswith(".zip"):
+        binary_bytes = _extract_zip_uv_bytes(archive_bytes, binary_name)
+    else:
+        raise ValueError(f"unsupported uv archive format: {archive_name!r}")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / binary_name
+    temporary = dest_dir / f".{binary_name}.{os.getpid()}.tmp"
+    try:
+        temporary.write_bytes(binary_bytes)
+        if not is_windows:
+            temporary.chmod(0o755)
+        os.replace(temporary, target)
+    except Exception:
+        if temporary.exists():
+            temporary.unlink()
+        raise
+    return target
+
+
 class _Host(Protocol):
     """Internal seam for process and OS dependencies."""
 
@@ -583,7 +813,11 @@ class _Host(Protocol):
 
     def venv_python(self, root: Path, venv_dir: str) -> Path: ...
 
-    def find_uv(self) -> str | None: ...
+    def find_uv(self, root: Path | None = None, uv_bin_dir: str = UV_BIN_DIR) -> str | None: ...
+
+    def platform_key(self) -> str | None: ...
+
+    def download(self, url: str, timeout: int) -> bytes: ...
 
     def run(
         self, command: list[str], cwd: Path, env: dict[str, str], timeout: int
@@ -616,8 +850,14 @@ class _RealHost:
     def venv_python(self, root: Path, venv_dir: str) -> Path:
         return venv_python(root, venv_dir)
 
-    def find_uv(self) -> str | None:
-        return find_uv()
+    def find_uv(self, root: Path | None = None, uv_bin_dir: str = UV_BIN_DIR) -> str | None:
+        return find_uv(root, uv_bin_dir=uv_bin_dir)
+
+    def platform_key(self) -> str | None:
+        return _current_platform_key()
+
+    def download(self, url: str, timeout: int) -> bytes:
+        return _download_https(url, timeout)
 
     def run(
         self, command: list[str], cwd: Path, env: dict[str, str], timeout: int
@@ -672,8 +912,16 @@ class _HostOverrides:
     def venv_python(self, root: Path, venv_dir: str) -> Path:
         return self._base.venv_python(root, venv_dir)
 
-    def find_uv(self) -> str | None:
-        return self._uv if self._uv else self._base.find_uv()
+    def find_uv(self, root: Path | None = None, uv_bin_dir: str = UV_BIN_DIR) -> str | None:
+        return self._uv if self._uv else self._base.find_uv(root, uv_bin_dir)
+
+    def platform_key(self) -> str | None:
+        if self._uv is not None:
+            return None
+        return self._base.platform_key()
+
+    def download(self, url: str, timeout: int) -> bytes:
+        return self._base.download(url, timeout)
 
     def run(
         self, command: list[str], cwd: Path, env: dict[str, str], timeout: int
@@ -783,6 +1031,61 @@ def _outcome(reason: str | None, spec: BootstrapSpec, **fields: object) -> _Outc
     return _Outcome(code=_EXIT_CODES[reason], payload=payload)
 
 
+def _pin_needs_uv_min(spec: BootstrapSpec) -> bool:
+    pin_version = version_tuple(spec.pin)
+    default_pin = version_tuple(PIN)
+    return pin_version is not None and default_pin is not None and pin_version >= default_pin
+
+
+def _can_download_uv(spec: BootstrapSpec, host: _Host) -> bool:
+    if not spec.download_uv:
+        return False
+    disabled = host.env.get(_NO_UV_DOWNLOAD_ENV, "").strip().lower()
+    if disabled in {"1", "true", "yes"}:
+        return False
+    platform_key = host.platform_key()
+    return platform_key is not None and platform_key in UV_SHA256
+
+
+def _install_pinned_uv(
+    root: Path,
+    spec: BootstrapSpec,
+    host: _Host,
+    steps: list[dict[str, Any]],
+) -> tuple[str | None, str | None]:
+    platform_key = host.platform_key()
+    if platform_key is None or platform_key not in UV_SHA256:
+        return None, f"unsupported platform for pinned uv download: {platform_key!r}"
+    archive_name, expected_sha256 = UV_SHA256[platform_key]
+    url = f"{UV_DOWNLOAD_BASE}/{UV_VERSION}/{archive_name}"
+    download_cmd = ["download-uv", url]
+    try:
+        archive_bytes = host.download(url, 120)
+        actual_sha256 = hashlib.sha256(archive_bytes).hexdigest()
+        if not hmac.compare_digest(actual_sha256, expected_sha256):
+            raise ValueError(
+                f"SHA-256 mismatch for {archive_name}: expected {expected_sha256}, got {actual_sha256}"
+            )
+        installed = _safe_extract_uv(
+            archive_bytes,
+            archive_name,
+            root / spec.uv_bin_dir,
+            is_windows=platform_key.startswith("windows-"),
+        )
+    except (
+        OSError,
+        ValueError,
+        tarfile.TarError,
+        zipfile.BadZipFile,
+        urllib.error.URLError,
+    ) as exc:
+        detail = _redact(str(exc))
+        steps.append(_step(download_cmd, {"returncode": 1, "stderr": detail}))
+        return None, detail
+    steps.append(_step(download_cmd, {"returncode": 0, "stderr": ""}))
+    return str(installed), None
+
+
 def _uv_upgrade_tip(
     spec: BootstrapSpec,
     uv: str,
@@ -790,9 +1093,7 @@ def _uv_upgrade_tip(
     env: dict[str, str],
     host: _Host,
 ) -> str | None:
-    pin_version = version_tuple(spec.pin)
-    default_pin = version_tuple(PIN)
-    if pin_version is None or default_pin is None or pin_version < default_pin:
+    if not _pin_needs_uv_min(spec):
         return None
     version = _uv_version(host.run, uv, root, env)
     if version is None or version >= UV_MIN_FOR_PIN:
@@ -841,10 +1142,6 @@ def _provision_outcome(
     venv_state: _VenvState | None = None,
 ) -> _Outcome:
     root = Path(root)
-    uv = host.find_uv()
-    if not uv:
-        return _provision_failure("needs_uv", spec, tip=spec.uv_install)
-
     state = venv_state if venv_state is not None else _inspect_venv(root, spec, host)
     python = state.python
     venv_path = root / spec.venv_dir
@@ -875,6 +1172,23 @@ def _provision_outcome(
                     detail=f"missing {label} requirements file(s): {', '.join(missing)}",
                     steps=steps,
                 )
+
+    uv = host.find_uv(root, spec.uv_bin_dir)
+    if not uv:
+        if not _can_download_uv(spec, host):
+            return _provision_failure("needs_uv", spec, tip=spec.uv_install)
+        uv, download_error = _install_pinned_uv(root, spec, host, steps)
+        if uv is None:
+            return _provision_failure("provision_failed", spec, detail=download_error, steps=steps)
+    elif need_venv and _pin_needs_uv_min(spec) and _can_download_uv(spec, host):
+        existing_version = _uv_version(host.run, uv, root, dict(host.env))
+        if existing_version is not None and existing_version < UV_MIN_FOR_PIN:
+            fresh_uv, download_error = _install_pinned_uv(root, spec, host, steps)
+            if fresh_uv is None:
+                return _provision_failure(
+                    "provision_failed", spec, detail=download_error, steps=steps
+                )
+            uv = fresh_uv
 
     if need_venv and venv_path.exists():
         try:
@@ -1000,7 +1314,10 @@ def provision(
     """Provision the pinned interpreter, venv, and application install.
 
     The caller is responsible for obtaining consent first.  This function never
-    prompts and never installs uv; a missing uv is returned as ``needs_uv``.
+    prompts; if ``uv`` is missing or older than ``UV_MIN_FOR_PIN`` and pinned
+    download is enabled on a supported platform, it downloads and SHA-256
+    verifies ``uv`` into ``root / spec.uv_bin_dir``.  Otherwise a missing ``uv``
+    returns ``needs_uv``.
     """
 
     host = _resolve_host(_host, uv=uv, run=run, probe=probe)

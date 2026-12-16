@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| 0.3.x | yes |
+| 0.4.x | yes |
 
 ## Reporting
 
@@ -25,9 +25,13 @@ tokens, or exploit details in a public issue.
 
 - The bootstrap does not download Python unless the caller passes the explicit
   `--install-python` consent flag.
-- The bootstrap never runs `curl | sh`; if uv is missing it returns a human
-  `tip` with the official uv installation docs link and stops. That tip is
-  never executed.
+- The bootstrap never runs `curl | sh` or `irm | iex`. After `--install-python`,
+  if `uv` is missing or too old, it downloads only the pinned `uv` release
+  archive over HTTPS, verifies its SHA-256 against an embedded checksum table,
+  and extracts `uv` into project-local `.uv-bin/` (rejecting path traversal
+  and symlinks). When automatic download is disabled, it returns a human `tip`
+  with the official uv installation docs link and stops. That tip is never
+  executed.
 - The bootstrap never modifies the system Python or its site-packages.
 - The bootstrap does not use `shell=True` and has no shell executor.
 - A project `.venv` from another interpreter is moved aside, not deleted.

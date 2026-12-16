@@ -49,5 +49,9 @@ The source of draft or published release asset listings and downloadable artifac
 _Avoid_: GitHub client, asset API, remote fetcher
 
 **Source Snapshot**:
-A single-read immutable capture of `core.py` bytes, its SHA-256 digest, package version, tag, and commit used for both vendoring writes and drift verification.
+A single-read immutable capture of `core.py` bytes, optional starter script bytes, SHA-256 digests, package version, tag, and commit used for both vendoring writes and drift verification.
 _Avoid_: Vendor bundle, release copy
+
+**Starter Script**:
+A Python-free shell (`bootstrap.sh`) or PowerShell (`bootstrap.ps1`) wrapper vendored alongside `core.py` that probes existing runtimes safely and, only with `--install-python` consent, provisions SHA-256-verified project-local `uv` and Python before handing off to `first_run.py`.
+_Avoid_: Installer script, launcher
