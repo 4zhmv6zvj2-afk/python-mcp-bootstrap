@@ -119,6 +119,8 @@ def test_wheel_build_install_and_vendor_smoke(tmp_path: Path) -> None:
     pytest.importorskip("hatchling")
 
     root = Path(__file__).resolve().parents[1]
+    meta_path = root / "src" / "python_mcp_bootstrap" / "_build_meta.json"
+    had_meta_before = meta_path.exists()
     expected_commit = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "HEAD"],
         capture_output=True,
@@ -141,7 +143,7 @@ def test_wheel_build_install_and_vendor_smoke(tmp_path: Path) -> None:
         check=False,
     )
     assert build_proc.returncode == 0, build_proc.stderr + build_proc.stdout
-    assert not (root / "src" / "python_mcp_bootstrap" / "_build_meta.json").exists()
+    assert meta_path.exists() is had_meta_before
 
     sdists = list(dist_dir.glob("*.tar.gz"))
     assert len(sdists) == 1
