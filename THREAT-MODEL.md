@@ -62,14 +62,14 @@
   - I7 The diagnostic CLI is read-only and never invokes `uv`, `pip`, or any subprocess. Enforced: `src/python_mcp_bootstrap/cli.py` `main`.
 - sinks: stdout JSON output, `find_uv` path probing.
 
-### S3 Vendoring and release-verification scripts
-- paths: `scripts/vendor.py`, `scripts/release_check.py`, `scripts/__init__.py`
+### S3 Vendoring, build-metadata stamping, and release-verification scripts
+- paths: `src/python_mcp_bootstrap/vendor.py`, `hatch_build.py`, `scripts/vendor.py`, `scripts/release_check.py`, `scripts/__init__.py`
 - reached by: P3, P4
-- input: CLI options (`--target`, `--dest`, `--tag`, `--source`, `--dist`), local Git state, `GITHUB_REPOSITORY`, GitHub Releases API responses and assets via `gh`, `SHA256SUMS`, `pyproject.toml`, `core.py`.
+- input: CLI options (`--target`, `--dest`, `--with-starters`, `--starters-dir`, `--tag`, `--source`, `--dist`), local Git state, `_build_meta.json`, `GITHUB_REPOSITORY`, GitHub Releases API responses and assets via `gh`, `SHA256SUMS`, `pyproject.toml`, `core.py`.
 - invariants:
-  - I8 `vendor.py` resolves `dest` inside `target`, rejects absolute paths, escapes outside `target`, and overwriting `VENDOR.json`; `--check` verifies SHA-256 and manifest equality without writing. Enforced: `scripts/vendor.py` `vendor`, `_check_existing`, `_atomic_write`.
+  - I8 `vendor.py` resolves `dest` and `starters_dir` inside `target` (including symlink resolution), rejects absolute paths, escapes outside `target`, and overwriting `VENDOR.json`; `--check` verifies SHA-256 and manifest equality without writing; installed wheels read stamped `_build_meta.json` without consulting any consumer Git repository; `hatch_build.py` stamps `_build_meta.json` in a temporary directory without mutating `src/`. Enforced: `src/python_mcp_bootstrap/vendor.py` `vendor`, `_resolve_in_target`, `_resolve_commit`, `_check_existing`, `_atomic_write`; `scripts/vendor.py` shim; `hatch_build.py` `CustomBuildHook`.
   - I9 `release_check.py` verifies tag/version match, annotated tag object type, required release assets (wheel, sdist, `SHA256SUMS`, `.sigstore.json`, `provenance.intoto.jsonl`), SHA-256 digests, and absence of local path/token patterns in tracked files. Enforced: `scripts/release_check.py` `check`, `_tag_problem`, `_release_asset_errors`, `_checksum_errors`, `_dist_errors`.
-- sinks: `subprocess.run` (`git`, `gh`), atomic writes into consumer `--target`, temporary directory asset downloads.
+- sinks: `subprocess.run` (`git`, `gh`), atomic writes into consumer `--target`, temporary directory build metadata and asset downloads.
 
 ### S4 CI, signing, and publishing workflows
 - paths: `.github/workflows/*.yml`, `requirements-*.txt`, `pyproject.toml`
