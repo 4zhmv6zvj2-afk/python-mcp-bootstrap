@@ -1320,7 +1320,9 @@ def test_provision_moves_aside_dangling_venv_symlink(tmp_path: Path) -> None:
     assert not venv.is_symlink()
     backup = tmp_path / ".venv.previous"
     assert backup.is_symlink()
-    assert backup.readlink() == missing_target
+    assert str(backup.readlink()).removeprefix("\\\\?\\") == str(missing_target).removeprefix(
+        "\\\\?\\"
+    )
 
 
 def test_floor_is_312_and_accepts_a_312_interpreter(tmp_path: Path) -> None:
@@ -2104,7 +2106,7 @@ def test_post_handoff_still_verifies_when_marker_missing_or_interpreter_differs(
     # 2. spec.env_var names a different interpreter than host.executable.
     other_python = tmp_path / "other" / "python"
     other_python.parent.mkdir(parents=True)
-    other_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    other_python.write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
     runner_diff = RunRecorder(failures={"example_mcp"})
     host_diff = FakeHost(
         env={spec.env_var: str(other_python), core._HANDOFF_ENV_VAR: spec.env_var},
@@ -2124,7 +2126,7 @@ def test_post_handoff_does_not_resolve_venv_python_symlink_target(tmp_path: Path
     spec = _spec(package_main=lambda _args: 0)
     base_python = tmp_path / "base" / "python"
     base_python.parent.mkdir(parents=True)
-    base_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    base_python.write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
 
     venv_py = venv_python(tmp_path, spec.venv_dir)
     venv_py.parent.mkdir(parents=True)
