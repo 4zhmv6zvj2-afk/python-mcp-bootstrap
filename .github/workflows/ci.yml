@@ -49,53 +49,6 @@ jobs:
       - name: Tests
         run: python -m pytest --cov --cov-report=term-missing --cov-fail-under=90
 
-  py39-smoke:
-    name: Python 3.9 pre-install upgrade (real uv)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Restore annotated release tag
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          git fetch origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" --force
-          test "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}")" = "tag"
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.12"
-          check-latest: true
-      - name: Install uv
-        run: python -m pip install --require-hashes -r requirements-uv.txt
-      - name: Show uv version
-        run: uv --version
-      - name: Vendor bootstrap into the example
-        run: python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py
-      - name: Check the vendored copy
-        run: python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py --check
-      - name: Install Python 3.9 with uv
-        run: |
-          uv python install 3.9 --no-bin
-          PY39=$(uv python find --no-project --managed-python 3.9)
-          echo "PY39=$PY39" >> "$GITHUB_ENV"
-          "$PY39" -VV
-      - name: Report python_too_old without consent on Python 3.9
-        working-directory: examples
-        run: |
-          "$PY39" -c '
-          import json, subprocess, sys
-          res = subprocess.run([sys.executable, "first_run.py"], capture_output=True, text=True, check=False)
-          assert res.returncode == 3, (res.returncode, res.stdout, res.stderr)
-          report = json.loads(res.stdout)
-          assert report["reason"] == "python_too_old", report
-          assert report["found"].startswith("3.9."), report
-          assert report["required"] == ">=3.12", report
-          assert report["needs_consent"] is True, report
-          '
-      - name: Upgrade to 3.15 via --install-python from Python 3.9
-        working-directory: examples
-        run: '"$PY39" first_run.py --install-python'
-
   py312-smoke:
     name: Python 3.12 import and exercise
     runs-on: ubuntu-latest

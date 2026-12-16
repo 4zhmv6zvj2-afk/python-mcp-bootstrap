@@ -19,7 +19,7 @@ consumer/
 ├── src/<package>/_vendor/
 │   ├── python_mcp_bootstrap.py   # copied core.py
 │   └── VENDOR.json               # source tag, commit, per-file sha256
-└── first_run.py                  # tiny adapter, must run on older Python
+└── first_run.py                  # tiny adapter
 ```
 
 Use `--with-starters` to place `bootstrap.sh` and `bootstrap.ps1` alongside
@@ -99,12 +99,10 @@ SPEC = BootstrapSpec(
 )
 ```
 
-`package_main` is required for a safe in-process continuation. Bootstrap hands
-off once and records the chosen interpreter in `spec.env_var`; a later pass
-that arrives with the variable set and no continuation gets a
-`missing_continuation` report (exit `7`) instead of another exec. A wrapper
-that branches on `spec.env_var` and skips `bootstrap()` after the handoff still
-works.
+`package_main` is required when continuing in-process. When the running
+interpreter already meets the floor and passes `verify_import`, `bootstrap()`
+sets `spec.env_var` and invokes `package_main` (or `main_fn`) in-process —
+raising `ValueError` if neither is configured instead of re-executing itself.
 
 Tip: when `first_run.py` runs on every launch, point `verify_import` at a
 lightweight leaf module (such as `example_mcp._version`) rather than a heavy
@@ -117,15 +115,14 @@ beside the vendored file.
 
 `install_args` are consumer-controlled. Path-like entries are rejected when
 the spec is built if they are absolute, Windows-rooted (including drive-relative
-`C:tmp`), contain `..`, or use a `file:` URL, including attached short values
-(`-t/tmp/x`) and `--flag=file:///...` forms. Venv- or system-redirecting flags
-(`--target`, `--prefix`, `--root`, `--python`, `--system`,
-`--break-system-packages`, and short forms) are rejected. Bootstrap places
-`--python <venv python>` before `install_args` and requires value-taking long
-flags to be passed as `--flag=VALUE` so they remain unambiguous during
-validation. Non-path flags such as `--index-url=https://...`
-pass through; credentials in reports are masked. The bootstrap passes the list
-to `uv pip install` directly and never uses a shell.
+`C:tmp`), contain `..`, or use a `file:` / `+file:` URL, including
+`--flag=VALUE` values, two-token `-C KEY=VALUE` / `--config-setting*` values,
+and attached short values (`-t/tmp/x`, `-ffile:///...`). Venv- or
+system-redirecting flags (`--target`, `--prefix`, `--root`, `--python`,
+`--system`, `--break-system-packages`, `-t`, `-p`) are rejected. Non-path flags
+such as `--index-url=https://...` pass through; URL userinfo and auth headers
+in reports are masked. The bootstrap passes the list to `uv pip install`
+directly and never uses a shell.
 
 For a source distribution, the adapter imports the vendored file rather than a
 Git dependency. The vendor step keeps the pre-install path auth-free.
@@ -165,11 +162,11 @@ it needs a newer interpreter, while the package itself targets 3.12+.
 
 Vendoring `core.py` remains the recommended pattern for pre-install wrappers,
 so the first-run path stays auth-free, independent of pip or PyPI, and
-importable before the application's dependencies exist. The vendored core is
-held to Python 3.9+ syntax and standard library only (and never imports the
-MCP SDK), so running a consumer's `first_run.py` under an older system Python
-(such as macOS `/usr/bin/python3` 3.9.6) cleanly reports `python_too_old` and
-supports `--install-python` to provision the pinned Python (`3.15` by default).
+importable before the application's dependencies exist. The vendored core uses
+Python 3.12+ syntax and standard library only (and never imports the MCP SDK);
+Stage 1 starter scripts (`bootstrap.sh` and `bootstrap.ps1`) handle zero-Python
+detection and provision SHA-256-verified project-local `uv` and the pinned
+Python (`3.15` by default) when `--install-python` is passed.
 
 ## Updating
 

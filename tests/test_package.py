@@ -32,8 +32,6 @@ PUBLIC_NAMES = {
     "UV_BIN_DIR",
     "UV_INSTALL",
     "UV_MIN_FOR_PIN",
-    "UV_SHA256",
-    "UV_VERSION",
     "VENV_DIR",
     "BootstrapSpec",
     "Exec",

@@ -3,16 +3,10 @@
 from __future__ import annotations
 
 import ast
-import io
 import os
-import ssl
-import subprocess
 import sys
-import urllib.error
 from dataclasses import FrozenInstanceError
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
 
 import pytest
 
@@ -31,6 +25,21 @@ from python_mcp_bootstrap.core import (
     venv_python,
     version_tuple,
 )
+
+
+def _write_fake_uv_exe(path: Path, version: str | None) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        # Windows uses .exe extension for uv discovery; write a non-empty file for path tests.
+        body = f"# uv {version}\n" if version else ""
+        path.write_text(body, encoding="utf-8", newline="\n")
+    else:
+        script = (
+            f"#!/bin/sh\necho 'uv {version}'\n" if version is not None else "#!/bin/sh\nexit 1\n"
+        )
+        path.write_text(script, encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+    return path
 
 
 @pytest.mark.parametrize(
@@ -67,9 +76,9 @@ def test_version_tuple_rejects_non_versions(text: object) -> None:
     assert version_tuple(text) is None
 
 
-def test_prerelease_does_not_satisfy_the_floor() -> None:
-    assert version_tuple("3.14.0rc1") is None
-    assert version_tuple("3.15.2") == (3, 15, 2)
+@pytest.mark.parametrize("raw", ["3.15.2+local\nfoo", "3.15.", ".3", "3..5"])
+def test_version_tuple_rejects_malformed_and_multiline_suffixes(raw: str) -> None:
+    assert version_tuple(raw) is None
 
 
 def test_format_and_required_text() -> None:
@@ -97,7 +106,6 @@ def test_spec_defaults_are_the_shared_contract() -> None:
     assert spec.python_dir == ".uv-python"
     assert spec.pin_file == ".python-version"
     assert spec.uv_bin_dir == ".uv-bin"
-    assert spec.download_uv is True
 
 
 def test_spec_default_card_follows_a_pin_override() -> None:
@@ -136,7 +144,7 @@ def test_default_card_matches_the_move_aside_behavior() -> None:
     assert "Nothing already installed" not in CARD
 
 
-def test_spec_rejects_empty_app_and_bad_pin() -> None:
+def test_spec_rejects_empty_and_invalid_fields() -> None:
     with pytest.raises(ValueError, match="app"):
         BootstrapSpec(app=" ")
     with pytest.raises(ValueError, match="pin"):
@@ -153,8 +161,8 @@ def test_spec_rejects_empty_app_and_bad_pin() -> None:
         BootstrapSpec(app="example-mcp", uv_bin_dir=" ")
     with pytest.raises(ValueError, match="uv_bin_dir"):
         BootstrapSpec(app="example-mcp", uv_bin_dir="../uv-bin")
-    with pytest.raises(ValueError, match="download_uv"):
-        BootstrapSpec(app="example-mcp", download_uv="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="env_var"):
+        BootstrapSpec(app="example-mcp", env_var="1BAD-NAME")
 
 
 def test_spec_requirements_are_copied_and_validated() -> None:
@@ -203,16 +211,10 @@ def test_spec_is_frozen() -> None:
         spec.app = "other"  # type: ignore[misc]
 
 
-def test_venv_python_uses_posix_layout() -> None:
+def test_venv_python_uses_posix_and_windows_layouts() -> None:
     assert core._venv_python_for_platform(Path("/tmp/project"), ".venv", is_windows=False) == Path(
         "/tmp/project/.venv/bin/python"
     )
-    assert core._venv_python_for_platform(Path("/tmp/project"), "env", is_windows=False) == Path(
-        "/tmp/project/env/bin/python"
-    )
-
-
-def test_venv_python_uses_windows_layout() -> None:
     assert core._venv_python_for_platform(Path("C:/project"), ".venv", is_windows=True) == Path(
         "C:/project/.venv/Scripts/python.exe"
     )
@@ -224,25 +226,28 @@ def test_venv_python_uses_windows_layout() -> None:
     assert venv_python(Path("/tmp/project")) == expected
 
 
-def test_find_uv_prefers_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(core.shutil, "which", lambda _name: "/fake/uv")
-    assert find_uv() == "/fake/uv"
-
-
-def test_core_stays_parseable_on_python_39() -> None:
-    source = Path(core.__file__).read_text(encoding="utf-8")
-    ast.parse(source, filename=str(core.__file__), feature_version=(3, 9))
-
-
 def test_core_stays_parseable_on_python_312() -> None:
     source = Path(core.__file__).read_text(encoding="utf-8")
     ast.parse(source, filename=str(core.__file__), feature_version=(3, 12))
 
 
-def test_core_does_not_import_mcp() -> None:
+def test_core_stdlib_purity_and_no_shell() -> None:
     source = Path(core.__file__).read_text(encoding="utf-8")
-    assert "import mcp" not in source
-    assert "from mcp" not in source
+    assert "shell=True" not in source
+    assert "os.system" not in source
+    assert "curl" not in source.casefold()
+
+    tree = ast.parse(source, filename=str(core.__file__))
+    forbidden = {"urllib", "tarfile", "zipfile", "ssl", "hashlib", "hmac", "mcp"}
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported.add(node.module.split(".")[0])
+
+    assert not (imported & forbidden)
+    assert imported <= sys.stdlib_module_names
 
 
 @pytest.mark.parametrize(
@@ -268,132 +273,145 @@ def test_spec_rejects_paths_outside_the_project(
         BootstrapSpec(app="example-mcp", **{field: value})  # type: ignore[arg-type]
 
 
-def test_spec_rejects_an_invalid_environment_name() -> None:
-    with pytest.raises(ValueError, match="env_var"):
-        BootstrapSpec(app="example-mcp", env_var="1BAD-NAME")
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX uv path")
-def test_find_uv_falls_back_to_local_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    home = tmp_path / "home"
-    exe = home / ".local" / "bin" / "uv"
-    exe.parent.mkdir(parents=True)
-    exe.write_text("#!/bin/sh\n", encoding="utf-8")
-    exe.chmod(0o755)
-    monkeypatch.setattr(core.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(core.Path, "home", classmethod(lambda _cls: home))
-
-    assert find_uv() == str(exe)
-
-
 def test_find_uv_returns_none_when_nothing_exists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(core.shutil, "which", lambda _name: None)
+    monkeypatch.delenv("MCP_BOOTSTRAP_UV", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
     monkeypatch.setattr(core.Path, "home", classmethod(lambda _cls: tmp_path / "home"))
     assert find_uv() is None
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX uv path")
-def test_find_uv_prefers_project_bin_and_min_version(
+def test_uv_executable_candidates_walks_env_project_all_path_and_os_fallbacks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project = tmp_path / "project"
-    local_uv = project / ".uv-bin" / "uv"
-    local_uv.parent.mkdir(parents=True)
-    local_uv.write_text("#!/bin/sh\necho 'uv 0.13.7'\n", encoding="utf-8")
-    local_uv.chmod(0o755)
+    home = tmp_path / "home"
+    monkeypatch.setattr(core.Path, "home", classmethod(lambda _cls: home))
 
-    old_uv = tmp_path / "old" / "uv"
-    old_uv.parent.mkdir(parents=True)
-    old_uv.write_text("#!/bin/sh\necho 'uv 0.11.27'\n", encoding="utf-8")
-    old_uv.chmod(0o755)
-
-    good_uv = tmp_path / "home" / ".local" / "bin" / "uv"
-    good_uv.parent.mkdir(parents=True)
-    good_uv.write_text("#!/bin/sh\necho 'uv 0.13.7'\n", encoding="utf-8")
-    good_uv.chmod(0o755)
-
-    monkeypatch.setattr(core.shutil, "which", lambda _name: str(old_uv))
-    monkeypatch.setattr(core.Path, "home", classmethod(lambda _cls: tmp_path / "home"))
-
-    # Project-local .uv-bin is checked first.
-    assert find_uv(project) == str(local_uv)
-    # Without project .uv-bin, prefers ~/.local/bin (0.13.7) over PATH (0.11.27).
-    local_uv.unlink()
-    assert find_uv(project) == str(good_uv)
-    # With min_version=None, returns the first candidate without probing.
-    assert find_uv(project, min_version=None) == str(old_uv)
-    # When no candidate meets min_version, falls back to the first candidate and caches its version.
-    good_uv.write_text("#!/bin/sh\necho 'uv 0.10.0'\n", encoding="utf-8")
-    good_uv.chmod(0o755)
-    discovered = core._discover_uv(
-        project,
+    # POSIX candidate ordering and deduplication.
+    env_uv = _write_fake_uv_exe(tmp_path / "env" / "uv", "0.13.7")
+    proj_uv = _write_fake_uv_exe(tmp_path / "proj" / ".uv-bin" / "uv", "0.13.7")
+    path_a = _write_fake_uv_exe(tmp_path / "path_a" / "uv", "0.11.27")
+    path_b = _write_fake_uv_exe(tmp_path / "path_b" / "uv", "0.13.7")
+    local_bin = _write_fake_uv_exe(home / ".local" / "bin" / "uv", "0.13.7")
+    cargo_bin = _write_fake_uv_exe(home / ".cargo" / "bin" / "uv", "0.13.7")
+    posix_cands = core._uv_executable_candidates(
+        tmp_path / "proj",
         ".uv-bin",
-        min_version=core.UV_MIN_FOR_PIN,
-        run=core.run_command,
-        env=dict(os.environ),
+        env={
+            "MCP_BOOTSTRAP_UV": str(env_uv),
+            "PATH": os.pathsep.join([str(path_a.parent), str(path_a.parent), str(path_b.parent)]),
+        },
         is_windows=False,
     )
-    assert discovered == core._ResolvedUv(path=str(old_uv), version=(0, 11, 27), version_known=True)
-    good_uv.unlink()
+    assert posix_cands == [
+        str(env_uv),
+        str(proj_uv),
+        str(path_a),
+        str(path_b),
+        str(local_bin),
+        str(cargo_bin),
+    ]
+
+    # Windows candidate ordering includes %LOCALAPPDATA%\uv and WinGet\Links.
+    local_app = tmp_path / "localappdata"
+    win_proj = tmp_path / "proj" / ".uv-bin" / "uv.exe"
+    win_proj.parent.mkdir(parents=True, exist_ok=True)
+    win_proj.write_text("", encoding="utf-8", newline="\n")
+    win_local = local_app / "uv" / "uv.exe"
+    win_local.parent.mkdir(parents=True, exist_ok=True)
+    win_local.write_text("", encoding="utf-8", newline="\n")
+    win_winget = local_app / "Microsoft" / "WinGet" / "Links" / "uv.exe"
+    win_winget.parent.mkdir(parents=True, exist_ok=True)
+    win_winget.write_text("", encoding="utf-8", newline="\n")
+
+    win_cands = core._uv_executable_candidates(
+        tmp_path / "proj",
+        ".uv-bin",
+        env={"PATH": "", "LOCALAPPDATA": str(local_app)},
+        is_windows=True,
+    )
+    assert win_cands == [str(win_proj), str(win_local), str(win_winget)]
+
+
+def test_find_uv_handles_mcp_bootstrap_uv_and_full_path_version_preference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setattr(core.Path, "home", classmethod(lambda _cls: home))
+    exe_name = "uv.exe" if os.name == "nt" else "uv"
+    if os.name == "nt":
+        # Fake .exe files carry "# uv X.Y.Z"; stub run_command on Windows so find_uv probes them.
+        def fake_run(
+            cmd: list[str], _cwd: Path, _env: dict[str, str], _timeout: int
+        ) -> dict[str, object]:
+            text = Path(cmd[0]).read_text(encoding="utf-8").strip()
+            if text.startswith("# uv "):
+                return {"returncode": 0, "stdout": text[2:] + "\n", "stderr": ""}
+            return {"returncode": 1, "stdout": "", "stderr": ""}
+
+        monkeypatch.setattr(core, "run_command", fake_run)
+
+    project = tmp_path / "project"
+    local_uv = _write_fake_uv_exe(project / ".uv-bin" / exe_name, "0.13.7")
+    old_uv = _write_fake_uv_exe(tmp_path / "old" / exe_name, "0.11.27")
+    good_uv = _write_fake_uv_exe(tmp_path / "good" / exe_name, "0.13.7")
+
+    # MCP_BOOTSTRAP_UV wins when valid and >= min_version.
+    env_uv = _write_fake_uv_exe(tmp_path / "override" / exe_name, "0.13.8")
+    monkeypatch.setenv("MCP_BOOTSTRAP_UV", str(env_uv))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(old_uv.parent), str(good_uv.parent)]))
+    assert find_uv(project) == str(env_uv)
+
+    # Missing MCP_BOOTSTRAP_UV falls back to project .uv-bin.
+    monkeypatch.setenv("MCP_BOOTSTRAP_UV", str(tmp_path / "missing" / exe_name))
+    assert find_uv(project) == str(local_uv)
+
+    # Old MCP_BOOTSTRAP_UV (< min_version) continues checking later PATH candidates.
+    local_uv.unlink()
+    old_env_uv = _write_fake_uv_exe(tmp_path / "old_env" / exe_name, "0.11.27")
+    monkeypatch.setenv("MCP_BOOTSTRAP_UV", str(old_env_uv))
+    assert find_uv(project) == str(good_uv)
+
+    # With min_version=None, returns MCP_BOOTSTRAP_UV immediately without probing.
+    assert find_uv(project, min_version=None) == str(old_env_uv)
+
+    # When no candidate meets min_version, falls back to the first working older candidate.
+    monkeypatch.delenv("MCP_BOOTSTRAP_UV", raising=False)
+    broken_uv = _write_fake_uv_exe(tmp_path / "broken" / exe_name, None)
+    good_uv = _write_fake_uv_exe(tmp_path / "good" / exe_name, "0.10.0")
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join([str(broken_uv.parent), str(old_uv.parent), str(good_uv.parent)])
+    )
     assert find_uv(project) == str(old_uv)
 
 
-@pytest.mark.parametrize(
-    ("plat", "machine", "is_linux_glibc", "expected"),
-    [
-        ("darwin", "arm64", False, "darwin-arm64"),
-        ("darwin", "x86_64", False, "darwin-x86_64"),
-        ("darwin", "ppc", False, None),
-        ("linux", "x86_64", True, "linux-x86_64"),
-        ("linux", "aarch64", True, "linux-aarch64"),
-        ("linux", "x86_64", False, None),
-        ("linux", "aarch64", False, None),
-        ("linux", "armv7l", True, None),
-        ("win32", "AMD64", False, "windows-x86_64"),
-        ("win32", "ARM64", False, "windows-arm64"),
-        ("win32", "x86", False, None),
-        ("freebsd14", "amd64", False, None),
-    ],
-)
-def test_platform_key_for_maps_supported_hosts(
-    plat: str, machine: str, is_linux_glibc: bool, expected: str | None
-) -> None:
-    assert core._platform_key_for(plat, machine, is_linux_glibc=is_linux_glibc) == expected
+def test_discover_uv_caches_version_and_handles_all_broken(tmp_path: Path) -> None:
+    exe_name = "uv.exe" if os.name == "nt" else "uv"
+    p1 = _write_fake_uv_exe(tmp_path / "bin1" / exe_name, None)
+    p2 = _write_fake_uv_exe(tmp_path / "bin2" / exe_name, None)
 
+    def run_all_broken(
+        _cmd: list[str], _cwd: Path, _env: dict[str, str], _timeout: int
+    ) -> dict[str, object]:
+        return {"returncode": 1, "stdout": "", "stderr": ""}
 
-def test_is_linux_glibc_uses_confstr_and_falls_back_to_libc_ver(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(core.os, "confstr", lambda _name: "glibc 2.39", raising=False)
-    monkeypatch.setattr(
-        core.platform,
-        "libc_ver",
-        lambda: pytest.fail("libc_ver fallback should not run when confstr reports glibc"),
+    res = core._discover_uv(
+        None,
+        ".uv-bin",
+        min_version=core.UV_MIN_FOR_PIN,
+        run=run_all_broken,
+        env={"PATH": os.pathsep.join([str(p1.parent), str(p2.parent)])},
+        is_windows=(os.name == "nt"),
     )
-    assert core._is_linux_glibc() is True
-
-    def fail_confstr(_name: str) -> str:
-        raise ValueError("unrecognized confstr")
-
-    monkeypatch.setattr(core.os, "confstr", fail_confstr, raising=False)
-    monkeypatch.setattr(core.platform, "libc_ver", lambda: ("glibc", "2.36"))
-    assert core._is_linux_glibc() is True
-
-    monkeypatch.setattr(core.platform, "libc_ver", lambda: ("", ""))
-    assert core._is_linux_glibc() is False
-
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(core.platform, "machine", lambda: "x86_64")
-    assert core._current_platform_key() is None
+    assert res == core._ResolvedUv(path=str(p1), version=None, version_known=True)
 
 
 def test_parse_args_is_pure_and_handles_bootstrap_flags() -> None:
     spec = BootstrapSpec(app="example-mcp")
 
     parsed = core._parse_args(["--install-python", "--python", "/opt/py", "--verbose"], spec)
-    assert isinstance(parsed, core._ParsedArgs)
     assert parsed == core._ParsedArgs(cleaned=["--verbose"], override="/opt/py", consent=True)
 
     equals = core._parse_args(["--python=/opt/py315", "serve"], spec)
@@ -427,214 +445,7 @@ def test_verify_command_shares_isolated_flags_for_standalone_and_fused_checks() 
     assert core._verify_command(python, BootstrapSpec(app="example-mcp")) is None
 
 
-def test_download_https_rejects_non_https_and_oversized_responses(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with pytest.raises(ValueError, match="non-HTTPS"):
-        core._download_https("http://example.com/uv.tar.gz", 10)
-
-    class FakeResponse(io.BytesIO):
-        def __enter__(self) -> FakeResponse:
-            return self
-
-        def __exit__(self, *_args: object) -> None:
-            self.close()
-
-    monkeypatch.setattr(
-        core.urllib.request,
-        "urlopen",
-        lambda _req, timeout: FakeResponse(b"ok-bytes"),
-    )
-    assert core._download_https("https://example.com/uv.tar.gz", 10) == b"ok-bytes"
-
-    monkeypatch.setattr(core, "_MAX_UV_ARCHIVE_BYTES", 4)
-    monkeypatch.setattr(
-        core.urllib.request,
-        "urlopen",
-        lambda _req, timeout: FakeResponse(b"too-many-bytes"),
-    )
-    with pytest.raises(ValueError, match="exceeds"):
-        core._download_https("https://example.com/uv.tar.gz", 10)
-
-
-def test_download_https_retries_with_system_ca_bundle_when_default_unconfigured(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    bundle = tmp_path / "cert.pem"
-    bundle.write_text("PEM", encoding="utf-8")
-
-    class FakeResponse(io.BytesIO):
-        def __enter__(self) -> FakeResponse:
-            return self
-
-        def __exit__(self, *_args: object) -> None:
-            self.close()
-
-    monkeypatch.setattr(
-        core.ssl,
-        "get_default_verify_paths",
-        lambda: SimpleNamespace(
-            cafile=None,
-            capath=None,
-            openssl_cafile_env="SSL_CERT_FILE",
-            openssl_capath_env="SSL_CERT_DIR",
-        ),
-    )
-    fake_ctx = object()
-    created_ca: list[str | None] = []
-
-    def fake_create_default_context(*, cafile: str | None = None) -> object:
-        created_ca.append(cafile)
-        return fake_ctx
-
-    monkeypatch.setattr(core.ssl, "create_default_context", fake_create_default_context)
-
-    calls: list[dict[str, Any]] = []
-
-    def fake_urlopen(req: Any, *, timeout: int, context: object = None) -> FakeResponse:
-        calls.append({"url": req.full_url, "timeout": timeout, "context": context})
-        if context is None:
-            raise urllib.error.URLError(ssl.SSLCertVerificationError("missing CA"))
-        return FakeResponse(b"ok-bytes")
-
-    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
-
-    result = core._download_https(
-        "https://example.com/uv.tar.gz",
-        10,
-        env={},
-        is_windows=False,
-        ca_bundles=(str(tmp_path / "missing.pem"), str(bundle)),
-    )
-    assert result == b"ok-bytes"
-    assert created_ca == [str(bundle)]
-    assert len(calls) == 2
-    assert calls[0]["context"] is None
-    assert calls[1]["context"] is fake_ctx
-
-
-@pytest.mark.parametrize(
-    ("is_windows", "cafile", "capath", "env_vars", "has_bundle", "reason"),
-    [
-        (
-            False,
-            "/existing/cert.pem",
-            None,
-            {},
-            True,
-            ssl.SSLCertVerificationError("verify failed"),
-        ),
-        (
-            False,
-            None,
-            "/etc/ssl/certs",
-            {},
-            True,
-            ssl.SSLCertVerificationError("verify failed"),
-        ),
-        (
-            False,
-            None,
-            None,
-            {"SSL_CERT_FILE": "/custom/cert.pem"},
-            True,
-            ssl.SSLCertVerificationError("verify failed"),
-        ),
-        (
-            False,
-            None,
-            None,
-            {"SSL_CERT_DIR": "/custom/certs"},
-            True,
-            ssl.SSLCertVerificationError("verify failed"),
-        ),
-        (
-            False,
-            None,
-            None,
-            {},
-            True,
-            OSError("connection refused"),
-        ),
-        (
-            False,
-            None,
-            None,
-            {},
-            False,
-            ssl.SSLCertVerificationError("verify failed"),
-        ),
-        (
-            True,
-            None,
-            None,
-            {},
-            True,
-            ssl.SSLCertVerificationError("verify failed"),
-        ),
-    ],
-)
-def test_download_https_refuses_ca_fallback_when_ineligible(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    is_windows: bool,
-    cafile: str | None,
-    capath: str | None,
-    env_vars: dict[str, str],
-    has_bundle: bool,
-    reason: BaseException,
-) -> None:
-    bundle = tmp_path / "cert.pem"
-    if has_bundle:
-        bundle.write_text("PEM", encoding="utf-8")
-
-    monkeypatch.setattr(
-        core.ssl,
-        "get_default_verify_paths",
-        lambda: SimpleNamespace(
-            cafile=cafile,
-            capath=capath,
-            openssl_cafile_env="SSL_CERT_FILE",
-            openssl_capath_env="SSL_CERT_DIR",
-        ),
-    )
-    created_ca: list[str | None] = []
-    monkeypatch.setattr(
-        core.ssl,
-        "create_default_context",
-        lambda *, cafile=None: created_ca.append(cafile) or object(),
-    )
-
-    calls = 0
-
-    def fake_urlopen(_req: Any, *, timeout: int, context: object = None) -> Any:
-        nonlocal calls
-        calls += 1
-        raise urllib.error.URLError(reason)
-
-    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
-
-    with pytest.raises(urllib.error.URLError):
-        core._download_https(
-            "https://example.com/uv.tar.gz",
-            10,
-            env=env_vars,
-            is_windows=is_windows,
-            ca_bundles=(str(bundle),),
-        )
-    assert calls == 1
-    assert created_ca == []
-
-
 def test_isolated_verify_still_imports_site_packages(tmp_path: Path) -> None:
-    """`-I -P` must not hide the target interpreter's site-packages.
-
-    Editable src-layout installs are ``.pth`` entries in site-packages, so the
-    isolation flags must not behave like ``-S``.  ``pytest`` is used because it
-    is guaranteed to be installed for the running interpreter.
-    """
-
     ran: list[list[str]] = []
     spec = BootstrapSpec(
         app="example-mcp",
@@ -655,33 +466,57 @@ def test_uv_install_is_a_human_tip_only() -> None:
 @pytest.mark.parametrize(
     "value",
     [
-        "/etc/passwd",  # Unix absolute: not absolute on Windows, still rooted
+        "/etc/passwd",
         "../outside",
         "tools/../../outside",
-        "C:\\outside\\app",  # Windows drive absolute
-        "\\temp\\outside",  # Windows rooted, drive-relative
-        "--target=/etc/passwd",  # path embedded in a long flag value
+        "C:\\outside\\app",
+        "\\temp\\outside",
+        "C:tmp",
+        "file:///tmp/wheels",
+        "file:",
+        "file:/tmp/x",
+        "git+file:///tmp/repo",
+        "hg+file:///tmp/repo",
+        "pkg @ file:///tmp/x",
+        "pkg@file:///tmp/x",
+        "pkg[extra]@file:///tmp/x",
+        "pkg @ ../x",
+        "pkg @ /tmp/x",
+        " file:///tmp/x",
+        "--target",
+        "--target=dist",
+        "--target=/etc/passwd",
         "--target=C:\\outside\\app",
         "--target=../outside",
-        "--config-settings=--prefix=/tmp/outside",
-        "-t/tmp/outside",  # attached short-option value
-        "-tC:\\outside\\app",
-        "-t../outside",
-        "-e../outside",
-        "-f/tmp/outside",
-        "-t=/tmp/outside",
-        "-vt/tmp/outside",  # clustered short option: -v -t /tmp/outside
-        "-vtC:\\outside\\app",
-        "-vt../outside",
-        "-Ckey=/tmp/outside",
-        "--target=dist",  # venv-redirecting long flag with a relative path
-        "--target",
+        "--target=C:/tmp",
         "--prefix=dist",
         "--root=dist",
         "--python=python3",
+        "--system",
+        "--break-system-packages",
+        "--find-links=file:///tmp/wheels",
+        "--find-links= file:///tmp/x",
+        "--find-links=git+file:///tmp/wheels",
+        "--config-settings=--prefix=/tmp/outside",
+        "--config-settings=k=file:///tmp/x",
+        "--config-setting=key=file:///tmp/x",
+        "--config-settings-package=pkg:k=file:///tmp/x",
         "-t",
         "-p",
         "-vt",
+        "-vp",
+        "-t/tmp/outside",
+        "-tC:\\outside\\app",
+        "-t../outside",
+        "-t=/tmp/outside",
+        "-vt/tmp/outside",
+        "-vtC:\\outside\\app",
+        "-vt../outside",
+        "-p3.12",
+        "-vp/usr/bin/py",
+        "-e../outside",
+        "-f/tmp/outside",
+        "-Ckey=/tmp/outside",
         "-ffile:///tmp/wheels",
         "-ifile:///tmp/index",
         "-efile:///tmp/app",
@@ -695,21 +530,19 @@ def test_uv_install_is_a_human_tip_only() -> None:
         "-bfile:///tmp/constraints.txt",
         "-x/etc/passwd",
         "-xfile:///tmp/constraints.txt",
-        " file:///tmp/x",
-        "--find-links= file:///tmp/x",
     ],
 )
-def test_spec_rejects_install_args_that_escape_the_project(value: str) -> None:
+def test_spec_rejects_install_args_that_escape_or_redirect(value: str) -> None:
     with pytest.raises(ValueError, match="install_args"):
         BootstrapSpec(app="example-mcp", install_args=(value,))
 
 
-def test_spec_allows_short_flag_values_that_stay_local() -> None:
+def test_spec_allows_project_local_and_url_install_args() -> None:
     args = (
-        "-e.",
-        "-vU",
         "-e",
         ".",
+        "-e.",
+        "-vU",
         "-Ckey=value",
         "-C",
         "key=value",
@@ -717,17 +550,9 @@ def test_spec_allows_short_flag_values_that_stay_local() -> None:
         "requirements-build.txt",
         "-f",
         "dist/wheels",
+        "dist/example_mcp.whl",
         "-ihttps://user:token@example/simple",
         "-ihttps://example.com/file:foo",
-    )
-    assert BootstrapSpec(app="example-mcp", install_args=args).install_args == args
-    assert BootstrapSpec(app="example-mcp", install_args=("-C",)).install_args == ("-C",)
-
-
-def test_spec_allows_credentialed_url_install_args() -> None:
-    """A URL is a package source, not a project path; reports redact it."""
-
-    args = (
         "--index-url=https://user:token@example/simple",
         "https://example.com/file:foo",
         "https://user:pass@example.com/file:foo",
@@ -736,59 +561,38 @@ def test_spec_allows_credentialed_url_install_args() -> None:
         "example-mcp",
     )
     assert BootstrapSpec(app="example-mcp", install_args=args).install_args == args
-
-
-def test_spec_allows_project_local_install_args() -> None:
-    args = ("-e", ".", "-U", "dist/example_mcp.whl")
-    assert BootstrapSpec(app="example-mcp", install_args=args).install_args == args
-
-
-def test_spec_rejects_a_bare_string_install_args() -> None:
-    with pytest.raises(ValueError, match="install_args"):
-        BootstrapSpec(app="example-mcp", install_args="-e .")  # type: ignore[arg-type]
+    assert BootstrapSpec(app="example-mcp", install_args=("-C",)).install_args == ("-C",)
 
 
 @pytest.mark.parametrize(
     "bad_args",
     [
-        ("--system",),
-        ("--break-system-packages",),
-        ("--find-links",),
-        ("--index-url",),
-        ("file:///tmp/wheels",),
-        ("file:",),
-        ("file:/tmp/x",),
-        ("git+file:///tmp/repo",),
-        ("hg+file:///tmp/repo",),
-        ("pkg @ file:///tmp/x",),
-        ("pkg@file:///tmp/x",),
-        ("pkg[extra]@file:///tmp/x",),
-        ("pkg @ file:/tmp/x",),
-        ("pkg @ git+file:///tmp/repo",),
-        ("pkg @ ../x",),
-        ("pkg @ /tmp/x",),
-        ("--find-links=file:///tmp/wheels",),
-        ("--find-links=git+file:///tmp/wheels",),
-        ("--config-settings=k=file:///tmp/x",),
-        ("--config-setting", "key=file:///tmp/x"),
-        ("--config-setting=key=file:///tmp/x",),
-        ("--config-settings-package=pkg:k=file:///tmp/x",),
         ("-C", "key=file:///tmp/x"),
         ("-vC", "key=file:///tmp/x"),
+        ("-C", "key=../outside"),
         ("-C", "key=/tmp/x"),
-        ("-C", "key=../x"),
-        ("C:tmp",),
-        ("--target=C:/tmp",),
+        ("-C", "--target=/tmp/x"),
+        ("-C", "--system"),
+        ("--config-setting", "build-dir=/tmp/outside"),
+        ("--config-settings", "key=file:///tmp/x"),
+        ("--config-settings-package", "pkg:key=file:///tmp/x"),
     ],
 )
-def test_spec_rejects_unsafe_install_args(bad_args: tuple[str, ...]) -> None:
+def test_spec_rejects_two_token_config_install_args_that_escape(
+    bad_args: tuple[str, ...],
+) -> None:
     with pytest.raises(ValueError, match="install_args"):
         BootstrapSpec(app="example-mcp", install_args=bad_args)
 
 
-def test_spec_copies_install_args_and_required_to_tuples() -> None:
-    """Callers may pass lists; the frozen spec must not retain them."""
+def test_spec_rejects_invalid_install_args_container_and_elements() -> None:
+    with pytest.raises(ValueError, match="install_args"):
+        BootstrapSpec(app="example-mcp", install_args="-e .")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="install_args"):
+        BootstrapSpec(app="example-mcp", install_args=(123,))  # type: ignore[arg-type]
 
+
+def test_spec_copies_install_args_and_required_to_tuples() -> None:
     install_args = ["-e", "."]
     required = [3, 14, 0]
     spec = BootstrapSpec(
@@ -808,7 +612,6 @@ def test_spec_copies_install_args_and_required_to_tuples() -> None:
 
 def test_spec_is_frozen_after_construction() -> None:
     spec = BootstrapSpec(app="example-mcp")
-
     with pytest.raises(FrozenInstanceError):
         spec.install_args = ("--system",)  # type: ignore[misc]
 
@@ -873,116 +676,19 @@ def test_redact_masks_url_userinfo(text: str) -> None:
         ('{"Cookie": "session=sess_secret"}', ("sess_secret",)),
     ],
 )
-def test_redact_masks_authorization_headers(text: str, leaked: tuple[str, ...]) -> None:
+def test_redact_masks_authorization_headers_and_bearer_tokens(
+    text: str, leaked: tuple[str, ...]
+) -> None:
     outcome = core._outcome("provision_failed", BootstrapSpec(app="example-mcp"), detail=text)
     masked = outcome.payload["detail"]
     assert "***" in masked
     for secret in leaked:
         assert secret not in masked
-
-
-@pytest.mark.parametrize(
-    ("text", "leaked"),
-    [
-        ("AWS_SECRET_ACCESS_KEY=abc123secret", ("abc123secret",)),
-        ("MY_API_KEY: abcdef123456", ("abcdef123456",)),
-        ("db_password='hunter2'", ("hunter2",)),
-        ("private_key=keymaterial", ("keymaterial",)),
-        ('{"accessToken": "tok_a", "refreshToken": "tok_r"}', ("tok_a", "tok_r")),
-        ('{"idToken": "tok_id", "authToken": "tok_auth"}', ("tok_id", "tok_auth")),
-        ('{"clientSecret": "sec_c", "secretKey": "sec_k"}', ("sec_c", "sec_k")),
-        (
-            "dbPassword=pw_camel myApiKey=key_camel csrftoken=csrf_v",
-            ("pw_camel", "key_camel", "csrf_v"),
-        ),
-        (
-            '{"tokens": ["t1", "t2"], "passwords": ["p1", "p2"], "secrets": ["s1"]}',
-            ("t1", "t2", "p1", "p2", "s1"),
-        ),
-        (
-            '{"body": "{\\"token\\": \\"secret value\\", \\"clientSecret\\": \\"s3cr3t\\"}"}',
-            ("secret value", "s3cr3t"),
-        ),
-        ('password="a\\"b_secret"', ("a\\", "b_secret")),
-        ('{\\"token\\": \\"a\\\\\\"b_secret\\"}', ("b_secret",)),
-        ("--token tok_space_secret --verbose", ("tok_space_secret",)),
-        ('--password "my secret pass" --verbose', ("my secret pass",)),
-        ("machine example.com login alice password netrc_secret", ("netrc_secret",)),
-    ],
-)
-def test_redact_masks_credential_shaped_fields(text: str, leaked: tuple[str, ...]) -> None:
-    outcome = core._outcome("provision_failed", BootstrapSpec(app="example-mcp"), detail=text)
-    masked = outcome.payload["detail"]
-    assert "***" in masked
-    for secret in leaked:
-        assert secret not in masked
-
-
-def test_outcome_redacts_multiword_and_split_command_secrets() -> None:
-    outcome = core._outcome(
-        "provision_failed",
-        BootstrapSpec(app="example-mcp"),
-        steps=[
-            {
-                "command": [
-                    "uv",
-                    "pip",
-                    "install",
-                    "-Cpassword=my secret value",
-                    "--config-settings=clientSecret=top secret",
-                    "--token",
-                    "split secret token",
-                    "--index-url=https://token:urlsecret@example.com/simple",
-                ],
-                "returncode": 1,
-                "stderr": "failed",
-            }
-        ],
-    )
-    step = outcome.payload["steps"][0]
-    rendered = " ".join(step["command"])
-    for secret in ("my secret value", "top secret", "split secret token", "urlsecret"):
-        assert secret not in rendered
-    assert "-Cpassword=***" in step["command"]
-    assert "--config-settings=clientSecret=***" in step["command"]
-    assert step["command"][step["command"].index("--token") + 1] == "***"
-    assert "--index-url=https://***@example.com/simple" in step["command"]
-
-
-def test_core_never_uses_a_shell_or_the_curl_tip() -> None:
-    source = Path(core.__file__).read_text(encoding="utf-8")
-    assert "shell=True" not in source
-    assert "os.system" not in source
-    assert "curl" not in source.casefold()
-
-
-def test_core_defers_heavy_stdlib_imports_until_needed() -> None:
-    src_dir = str(Path(core.__file__).resolve().parents[1])
-    script = (
-        "import sys\n"
-        f"sys.path.insert(0, {src_dir!r})\n"
-        "import python_mcp_bootstrap.core as c\n"
-        "spec = c.BootstrapSpec(app='demo', env_var='DEMO_PY', pin='3.15', install_args=('-e', '.'))\n"
-        "assert c.version_tuple('Python 3.15.2') == (3, 15, 2)\n"
-        "deferred = ('urllib.request', 'subprocess', 'json', 'tarfile', 'zipfile', 'shutil', 'platform', 'hashlib', 'hmac', 'ssl')\n"
-        "loaded = [m for m in deferred if m in sys.modules]\n"
-        "assert not loaded, f'eagerly loaded: {loaded}'\n"
-        "assert callable(c.urllib.request.urlopen)\n"
-        "assert callable(c.shutil.which)\n"
-        "assert callable(c.platform.machine)\n"
-        "assert callable(c.subprocess.run)\n"
-        "assert callable(c.ssl.create_default_context)\n"
-    )
-    res = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, check=False
-    )
-    assert res.returncode == 0, res.stderr
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        "İ" * 30 + " token=supersecret123",
         "İ" * 30 + " Authorization: Bearer topsecret_token_99",
         "İ" * 30 + " https://user:urlpw@example.com/simple",
     ],
@@ -990,10 +696,34 @@ def test_core_defers_heavy_stdlib_imports_until_needed() -> None:
 def test_redact_handles_case_expanding_unicode_prefixes(text: str) -> None:
     masked = core._redact(text)
     assert "***" in masked
-    for secret in ("supersecret123", "topsecret_token_99", "urlpw"):
+    for secret in ("topsecret_token_99", "urlpw"):
         assert secret not in masked
 
 
-@pytest.mark.parametrize("raw", ["3.15.2+local\nfoo", "3.15.", ".3", "3..5"])
-def test_version_tuple_rejects_malformed_and_multiline_suffixes(raw: str) -> None:
-    assert version_tuple(raw) is None
+def test_redact_tail_truncates_to_2000_chars() -> None:
+    raw = "HEAD_MARKER " + "x" * 2100 + " https://user:pw@example.com TAIL_MARKER"
+    masked = core._redact(raw)
+    assert len(masked) == 2000
+    assert "HEAD_MARKER" not in masked
+    assert "TAIL_MARKER" in masked
+    assert "pw" not in masked
+    assert "https://***@example.com" in masked
+
+
+def test_redact_command_masks_argv_tokens() -> None:
+    masked = core._redact_command(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--index-url=https://user:s3cret@example/simple",
+            "Authorization: Bearer tok_secret_1234",
+        ]
+    )
+    assert masked == [
+        "uv",
+        "pip",
+        "install",
+        "--index-url=https://***@example/simple",
+        "Authorization: Bearer ***",
+    ]

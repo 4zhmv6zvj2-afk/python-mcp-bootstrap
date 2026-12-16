@@ -117,6 +117,12 @@ def _run_sh(
     )
 
 
+def _sh_var(text: str, name: str) -> str:
+    match = re.search(rf'^{re.escape(name)}="([^"]*)"', text, re.MULTILINE)
+    assert match is not None, f"missing {name} in bootstrap.sh"
+    return match.group(1)
+
+
 def test_uv_manifest_is_identical_across_core_sh_and_ps1() -> None:
     assert check_uv_manifest_sync(ROOT) == []
 
@@ -129,7 +135,9 @@ def test_uv_manifest_sync_detects_drift(tmp_path: Path) -> None:
 
     sh_text = (pkg / "bootstrap.sh").read_text(encoding="utf-8")
     (pkg / "bootstrap.sh").write_text(
-        sh_text.replace(core.UV_VERSION, "0.99.0"), encoding="utf-8", newline="\n"
+        sh_text.replace(_sh_var(sh_text, "UV_VERSION"), "0.99.0"),
+        encoding="utf-8",
+        newline="\n",
     )
     errors = check_uv_manifest_sync(tmp_path)
     assert any("UV_VERSION" in err for err in errors)
@@ -555,10 +563,9 @@ def test_bootstrap_sh_rejects_hash_mismatch_network_error_bad_arch_and_traversal
     trav_tar.write_bytes(trav_bytes)
     trav_sha = hashlib.sha256(trav_bytes).hexdigest()
     script_trav = _copy_starter(proj_trav)
+    trav_text = script_trav.read_text(encoding="utf-8")
     script_trav.write_text(
-        script_trav.read_text(encoding="utf-8").replace(
-            core.UV_SHA256["linux-x86_64"][1], trav_sha
-        ),
+        trav_text.replace(_sh_var(trav_text, "UV_SHA256_LINUX_X86_64"), trav_sha),
         encoding="utf-8",
         newline="\n",
     )
@@ -587,8 +594,9 @@ def test_bootstrap_sh_rejects_hash_mismatch_network_error_bad_arch_and_traversal
     proj_sym = tmp_path / "symlink-tar"
     proj_sym.mkdir()
     script_sym = _copy_starter(proj_sym)
+    sym_text = script_sym.read_text(encoding="utf-8")
     script_sym.write_text(
-        script_sym.read_text(encoding="utf-8").replace(core.UV_SHA256["linux-x86_64"][1], sym_sha),
+        sym_text.replace(_sh_var(sym_text, "UV_SHA256_LINUX_X86_64"), sym_sha),
         encoding="utf-8",
         newline="\n",
     )
@@ -693,8 +701,9 @@ def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
     archive_sha = hashlib.sha256(archive_bytes).hexdigest()
 
     script = _copy_starter(project)
+    script_text = script.read_text(encoding="utf-8")
     script.write_text(
-        script.read_text(encoding="utf-8").replace(core.UV_SHA256["linux-x86_64"][1], archive_sha),
+        script_text.replace(_sh_var(script_text, "UV_SHA256_LINUX_X86_64"), archive_sha),
         encoding="utf-8",
         newline="\n",
     )

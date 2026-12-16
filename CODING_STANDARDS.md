@@ -8,12 +8,12 @@ Keep runtime bootstrap logic self-contained in `src/python_mcp_bootstrap/core.py
 
 ## Seam-level testing
 
-Exercise behavior through public entry points and deepened seams (`FakeHost`, `ReleaseStore`, `SourceSnapshot`) rather than monkeypatching private helpers. Add a new seam only when a second real adapter (such as an in-memory test double alongside production I/O) earns it.
+Exercise behavior through public entry points and callbacks (`run`, `probe`, `exec_fn`, `uv`, `current`, `main_fn`) or deepened seams (`ReleaseStore`, `SourceSnapshot`) rather than duplicating private logic. Add a new seam only when a second real adapter (such as an in-memory test double alongside production I/O) earns it.
 
 ## Cross-platform test fixtures
 
 Build fixtures so POSIX and Windows runs stay aligned:
-- Resolve fake `.venv` paths through the same host platform (`host.venv_python(...)` or `os.name == "nt"`).
+- Resolve fake `.venv` paths through the same host platform (`venv_python(...)`, `_venv_python_for_platform(...)`, or `os.name == "nt"`).
 - Normalize symlink/path assertions where Windows adds extended-length (`\\?\`) prefixes.
 - Write byte-exact fixtures with `write_bytes()` or explicit `newline="\n"`.
 
