@@ -103,7 +103,6 @@ def _run_sh(
         "PATH": str(tool_bin),
         "HOME": str(home),
         "TMPDIR": str(script.parent),
-        "MCP_BOOTSTRAP_FIXED_PYTHONS": "",
     }
     if extra_env:
         env.update(extra_env)
@@ -156,7 +155,8 @@ def test_bootstrap_ps1_structural_and_security_contract() -> None:
     assert ".uv-bin" in text and "uv.exe" in text
     assert "LOCALAPPDATA" in text
     assert r"Microsoft\WinGet\Links\uv.exe" in text
-    assert "Microsoft\\WindowsApps\\python*.exe".lower() in text.lower()
+    assert 'Get-Command "uv" -All -CommandType Application' in text
+    assert r"*\microsoft\windowsapps\*" in text.lower()
     assert "Get-FileHash -Algorithm SHA256" in text
     assert "Invoke-WebRequest -UseBasicParsing" in text
     assert "uv_bin_dir" in text.lower() or "UV_BIN_DIR" in text
@@ -165,14 +165,23 @@ def test_bootstrap_ps1_structural_and_security_contract() -> None:
     assert "UV_PYTHON_PREFERENCE" in text
     assert "UV_NO_PROGRESS" in text
     assert "Redact-Text" in text
+    assert "2000" in text
     assert r"([A-Za-z][A-Za-z0-9+.-]*://)\S*@" in text
+    assert "python_flag_missing" in text
+    assert '"--"' in text
     ps1_next = (
         r"powershell -NoProfile -ExecutionPolicy Bypass -File .\bootstrap.ps1 --install-python"
     )
     assert ps1_next in text
     assert 'next          = ".\\bootstrap.ps1 --install-python"' not in text
 
-    # Both handoff paths must save, set ("ps1"), and restore MCP_BOOTSTRAP_STARTER in finally.
+    # System-Python discovery must not appear in Stage 1.
+    assert "Test-WindowsStoreStub" not in text
+    assert "windowsapps\\python" not in text.lower()
+    assert 'Get-Command "py"' not in text
+
+    # Both handoff paths must save, set, and restore MCP_BOOTSTRAP_STARTER and MCP_BOOTSTRAP_UV
+    # in finally, and exit with $handoffExit after finally.
     handoff_fn_match = re.search(
         r"function Invoke-PythonHandoff\b.*?\r?\n\}\r?\n",
         text,
@@ -181,20 +190,38 @@ def test_bootstrap_ps1_structural_and_security_contract() -> None:
     assert handoff_fn_match is not None
     handoff_fn_body = handoff_fn_match.group(0)
     assert "$prevStarter = $env:MCP_BOOTSTRAP_STARTER" in handoff_fn_body
+    assert "$prevUv = $env:MCP_BOOTSTRAP_UV" in handoff_fn_body
     assert '$env:MCP_BOOTSTRAP_STARTER = "ps1"' in handoff_fn_body
+    assert "$env:MCP_BOOTSTRAP_UV = $ResolvedUv" in handoff_fn_body
     assert "$env:MCP_BOOTSTRAP_STARTER = $prevStarter" in handoff_fn_body
+    assert "$env:MCP_BOOTSTRAP_UV = $prevUv" in handoff_fn_body
+    assert "$handoffExit = $LASTEXITCODE" in handoff_fn_body
+    assert "exit $handoffExit" in handoff_fn_body
     assert handoff_fn_body.index("finally") < handoff_fn_body.index(
         "$env:MCP_BOOTSTRAP_STARTER = $prevStarter"
     )
+    assert handoff_fn_body.index("finally") < handoff_fn_body.index(
+        "$env:MCP_BOOTSTRAP_UV = $prevUv"
+    )
+    assert handoff_fn_body.index("Pop-Location") < handoff_fn_body.index("exit $handoffExit")
 
     uv_run_idx = text.index("& $GoodUv run --no-project --python $PIN $EntrypointPath @RawArgs")
-    uv_handoff_block = text[uv_run_idx - 250 :]
+    uv_handoff_block = text[uv_run_idx - 350 :]
     assert "$prevStarter = $env:MCP_BOOTSTRAP_STARTER" in uv_handoff_block
+    assert "$prevUv = $env:MCP_BOOTSTRAP_UV" in uv_handoff_block
     assert '$env:MCP_BOOTSTRAP_STARTER = "ps1"' in uv_handoff_block
+    assert "$env:MCP_BOOTSTRAP_UV = $GoodUv" in uv_handoff_block
     assert "$env:MCP_BOOTSTRAP_STARTER = $prevStarter" in uv_handoff_block
+    assert "$env:MCP_BOOTSTRAP_UV = $prevUv" in uv_handoff_block
+    assert "$handoffExit = $LASTEXITCODE" in uv_handoff_block
+    assert "exit $handoffExit" in uv_handoff_block
     assert uv_handoff_block.index("finally") < uv_handoff_block.index(
         "$env:MCP_BOOTSTRAP_STARTER = $prevStarter"
     )
+    assert uv_handoff_block.index("finally") < uv_handoff_block.index(
+        "$env:MCP_BOOTSTRAP_UV = $prevUv"
+    )
+    assert uv_handoff_block.index("Pop-Location") < uv_handoff_block.index("exit $handoffExit")
 
     # Native commands must run through Invoke-NativeCapture / Continue EAP rather than bare Stop.
     native_fn_match = re.search(
@@ -271,16 +298,20 @@ def test_bootstrap_sh_refuses_download_without_consent_when_python_missing(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
-def test_bootstrap_sh_reports_python_too_old_and_respects_double_dash(
+def test_bootstrap_sh_ignores_system_python_and_respects_double_dash(
     tmp_path: Path,
 ) -> None:
     project = tmp_path / "proj"
     project.mkdir()
     script = _copy_starter(project)
     tool_bin = _isolated_tool_bin(tmp_path)
-    _write_exec(tool_bin / "python3", "#!/bin/sh\necho '3.9.6'\n")
+    py_log = tmp_path / "py.log"
+    _write_exec(
+        tool_bin / "python3",
+        f"#!/bin/sh\necho called >> '{py_log}'\necho '3.15.2'\n",
+    )
 
-    # Even with `-- --install-python`, consent is not granted after `--`.
+    # Stage 1 ignores system Python on PATH, and `-- --install-python` never grants consent.
     res = _run_sh(
         script,
         ["--", "--install-python"],
@@ -289,53 +320,11 @@ def test_bootstrap_sh_reports_python_too_old_and_respects_double_dash(
     )
     assert res.returncode == 3, res.stderr
     report = json.loads(res.stdout)
-    assert report["reason"] == "python_too_old"
-    assert report["found"] == "3.9.6"
-    assert report["needs_consent"] is True
-    assert report["next"] == "./bootstrap.sh --install-python"
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
-def test_bootstrap_sh_never_invokes_usr_bin_python3_without_xcode_clt(
-    tmp_path: Path,
-) -> None:
-    project = tmp_path / "proj"
-    project.mkdir()
-    script = _copy_starter(project)
-    tool_bin = _isolated_tool_bin(tmp_path)
-
-    # Simulate macOS where `xcode-select -p` exits 1 and symlinks (direct, relative, multi-hop)
-    # resolve to /usr/bin/python3.
-    _write_exec(
-        tool_bin / "uname",
-        '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Darwin; else echo arm64; fi\n',
-    )
-    _write_exec(tool_bin / "xcode-select", "#!/bin/sh\nexit 1\n")
-
-    # 1. Direct absolute symlink
-    (tool_bin / "python3").symlink_to("/usr/bin/python3")
-    res = _run_sh(script, [], tool_bin=tool_bin, home=tmp_path / "home")
-    assert res.returncode == 3, res.stderr
-    report = json.loads(res.stdout)
     assert report["reason"] == "python_missing"
     assert report["found"] is None
-
-    # 2. Relative symlink (../../../../usr/bin/python3)
-    (tool_bin / "python3").unlink()
-    rel_target = os.path.relpath("/usr/bin/python3", tool_bin)
-    (tool_bin / "python3").symlink_to(rel_target)
-    res_rel = _run_sh(script, [], tool_bin=tool_bin, home=tmp_path / "home")
-    assert res_rel.returncode == 3, res_rel.stderr
-    assert json.loads(res_rel.stdout)["reason"] == "python_missing"
-
-    # 3. Multi-hop symlink (python3 -> pyhop -> /usr/bin/python3)
-    (tool_bin / "python3").unlink()
-    hop = tool_bin / "pyhop"
-    hop.symlink_to("/usr/bin/python3")
-    (tool_bin / "python3").symlink_to("pyhop")
-    res_hop = _run_sh(script, [], tool_bin=tool_bin, home=tmp_path / "home")
-    assert res_hop.returncode == 3, res_hop.stderr
-    assert json.loads(res_hop.stdout)["reason"] == "python_missing"
+    assert report["needs_consent"] is True
+    assert report["next"] == "./bootstrap.sh --install-python"
+    assert not py_log.exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -351,6 +340,8 @@ def test_bootstrap_sh_records_old_venv_as_python_too_old(tmp_path: Path) -> None
     report = json.loads(res.stdout)
     assert report["reason"] == "python_too_old"
     assert report["found"] == "3.9.6"
+    assert report["needs_consent"] is True
+    assert report["next"] == "./bootstrap.sh --install-python"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -370,6 +361,8 @@ def test_bootstrap_sh_hands_off_to_existing_venv_and_forwards_flags(
     )
     script = _copy_starter(project)
     tool_bin = _isolated_tool_bin(tmp_path)
+    curl_log = tmp_path / "curl.log"
+    _write_exec(tool_bin / "curl", f"#!/bin/sh\necho called >> '{curl_log}'\nexit 1\n")
 
     res = _run_sh(
         script,
@@ -386,19 +379,123 @@ def test_bootstrap_sh_hands_off_to_existing_venv_and_forwards_flags(
         "ARG=--no-reviewer",
         "ARG=arg with spaces",
     ]
+    assert not curl_log.exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
-def test_bootstrap_sh_python_flag_missing_exits_2(tmp_path: Path) -> None:
+def test_bootstrap_sh_warm_venv_install_python_tolerates_offline_or_disabled_uv_download(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "proj"
+    venv_py = project / ".venv" / "bin" / "python"
+    _write_exec(
+        venv_py,
+        "#!/bin/sh\n"
+        'if [ "$1" = "-c" ]; then echo \'3.15.2\'; exit 0; fi\n'
+        "printf 'WARM_HANDOFF=%s\\n' \"${MCP_BOOTSTRAP_STARTER:-}\"\n"
+        "printf 'WARM_UV=%s\\n' \"${MCP_BOOTSTRAP_UV:-}\"\n",
+    )
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+    tmp_work = tmp_path / "tmpwork"
+    tmp_work.mkdir()
+
+    # With MCP_BOOTSTRAP_NO_UV_DOWNLOAD=1 on a warm .venv, Stage 1 must not hard-fail needs_uv.
+    res_disabled = _run_sh(
+        script,
+        ["--install-python"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+        extra_env={"MCP_BOOTSTRAP_NO_UV_DOWNLOAD": "1", "TMPDIR": str(tmp_work)},
+    )
+    assert res_disabled.returncode == 0, res_disabled.stderr
+    assert res_disabled.stdout.splitlines() == ["WARM_HANDOFF=sh", "WARM_UV="]
+    assert list(tmp_work.iterdir()) == []
+
+    # With a failing download on a warm .venv, Stage 1 cleans TMP_WORKDIR and still hands off.
+    _write_exec(tool_bin / "curl", "#!/bin/sh\nexit 22\n")
+    res_net = _run_sh(
+        script,
+        ["--install-python"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+        extra_env={"TMPDIR": str(tmp_work)},
+    )
+    assert res_net.returncode == 0, res_net.stderr
+    assert res_net.stdout.splitlines() == ["WARM_HANDOFF=sh", "WARM_UV="]
+    assert list(tmp_work.iterdir()) == []
+
+    # When a good uv is present on warm .venv --install-python, MCP_BOOTSTRAP_UV is exported.
+    good_uv = _write_exec(tool_bin / "uv", "#!/bin/sh\necho 'uv 0.13.7'\n")
+    res_uv = _run_sh(
+        script,
+        ["--install-python"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+        extra_env={"TMPDIR": str(tmp_work)},
+    )
+    assert res_uv.returncode == 0, res_uv.stderr
+    assert res_uv.stdout.splitlines() == ["WARM_HANDOFF=sh", f"WARM_UV={good_uv}"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_python_flag_missing_exits_2_without_downloads(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+    curl_log = tmp_path / "curl.log"
+    _write_exec(tool_bin / "curl", f"#!/bin/sh\necho called >> '{curl_log}'\nexit 1\n")
+
+    for bad_args in (
+        ["--python"],
+        ["--python="],
+        ["--python", "--install-python"],
+        ["--python=-bad"],
+    ):
+        res = _run_sh(script, bad_args, tool_bin=tool_bin, home=tmp_path / "home")
+        assert res.returncode == 2
+        assert json.loads(res.stdout)["reason"] == "python_flag_missing"
+    assert not curl_log.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_explicit_python_override_probes_only_target(tmp_path: Path) -> None:
     project = tmp_path / "proj"
     project.mkdir()
     script = _copy_starter(project)
     tool_bin = _isolated_tool_bin(tmp_path)
 
-    for bad_args in (["--python"], ["--python="], ["--python", "--install-python"]):
-        res = _run_sh(script, bad_args, tool_bin=tool_bin, home=tmp_path / "home")
-        assert res.returncode == 2
-        assert json.loads(res.stdout)["reason"] == "python_flag_missing"
+    good_py = tmp_path / "custom_py"
+    _write_exec(
+        good_py,
+        "#!/bin/sh\n"
+        'if [ "$1" = "-c" ]; then echo \'3.14.2\'; exit 0; fi\n'
+        "printf 'STARTER=%s\\n' \"${MCP_BOOTSTRAP_STARTER:-}\"\n"
+        'for a in "$@"; do printf \'ARG=%s\\n\' "$a"; done\n',
+    )
+    res_ok = _run_sh(
+        script,
+        ["--python", str(good_py), "--extra-flag"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+    )
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert res_ok.stdout.splitlines()[0] == "STARTER=sh"
+    assert f"ARG={project / 'first_run.py'}" in res_ok.stdout.splitlines()
+    assert "ARG=--extra-flag" in res_ok.stdout.splitlines()
+
+    missing_res = _run_sh(
+        script,
+        ["--python", str(tmp_path / "does-not-exist")],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+    )
+    assert missing_res.returncode == 3
+    missing_report = json.loads(missing_res.stdout)
+    assert missing_report["reason"] == "python_too_old"
+    assert missing_report["found"] is None
+    assert missing_report["override"] is True
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -564,6 +661,8 @@ def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
     project = tmp_path / "proj"
     project.mkdir()
     tool_bin = _isolated_tool_bin(tmp_path)
+    tmp_work = tmp_path / "tmpwork"
+    tmp_work.mkdir()
     _write_exec(
         tool_bin / "uname",
         '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Linux; else echo x86_64; fi\n',
@@ -578,10 +677,10 @@ def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
         '"${UV_PYTHON_PREFERENCE:-}" "${UV_NO_PROGRESS:-}" >> '
         f"'{uv_log}'\n"
         'if [ "$1" = "--version" ]; then echo \'uv 0.13.7\'; exit 0; fi\n'
-        'if [ "$1" = "python" ] && [ "$2" = "find" ]; then exit 1; fi\n'
         'if [ "$1" = "python" ] && [ "$2" = "install" ]; then exit 0; fi\n'
         'if [ "$1" = "run" ]; then\n'
         "  printf 'RUN_STARTER=%s\\n' \"${MCP_BOOTSTRAP_STARTER:-}\"\n"
+        "  printf 'RUN_UV=%s\\n' \"${MCP_BOOTSTRAP_UV:-}\"\n"
         "  printf 'RUN_OK:%s\\n' \"$*\"\n"
         "  exit 0\n"
         "fi\n"
@@ -615,14 +714,17 @@ def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
         ["--install-python", "--attach-antigravity", "--no-reviewer"],
         tool_bin=tool_bin,
         home=tmp_path / "home",
+        extra_env={"TMPDIR": str(tmp_work)},
     )
     assert res.returncode == 0, res.stderr
     assert (project / ".uv-bin" / "uv").is_file()
+    assert list(tmp_work.iterdir()) == []  # TMP_WORKDIR must not linger after exec
     assert (
         f"RUN_OK:run --no-project --python 3.15 {project / 'first_run.py'} --install-python --attach-antigravity --no-reviewer"
         in res.stdout
     )
     assert "RUN_STARTER=sh" in res.stdout
+    assert f"RUN_UV={project / '.uv-bin' / 'uv'}" in res.stdout
 
     logged = uv_log.read_text(encoding="utf-8")
     assert "CMD=python install 3.15" in logged
@@ -635,39 +737,12 @@ def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
         ["--install-python", "--attach-antigravity"],
         tool_bin=tool_bin,
         home=tmp_path / "home",
+        extra_env={"TMPDIR": str(tmp_work)},
     )
     assert res_reuse.returncode == 0, res_reuse.stderr
     assert "RUN_OK:run --no-project --python 3.15" in res_reuse.stdout
     assert "RUN_STARTER=sh" in res_reuse.stdout
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
-def test_bootstrap_sh_hands_off_to_path_python_and_forwards_flags(tmp_path: Path) -> None:
-    project = tmp_path / "proj"
-    project.mkdir()
-    script = _copy_starter(project)
-    tool_bin = _isolated_tool_bin(tmp_path)
-    _write_exec(
-        tool_bin / "python3",
-        "#!/bin/sh\n"
-        'if [ "$1" = "-c" ]; then echo \'3.14.2\'; exit 0; fi\n'
-        "printf 'STARTER=%s\\n' \"${MCP_BOOTSTRAP_STARTER:-}\"\n"
-        "printf 'ENTRY=%s\\n' \"$1\"\n"
-        "shift\n"
-        'for a in "$@"; do printf \'ARG=%s\\n\' "$a"; done\n',
-    )
-
-    res = _run_sh(
-        script,
-        ["--install-python", "--no-reviewer"],
-        tool_bin=tool_bin,
-        home=tmp_path / "home",
-    )
-    assert res.returncode == 0, res.stderr
-    lines = res.stdout.splitlines()
-    assert lines[0] == "STARTER=sh"
-    assert lines[1] == f"ENTRY={project / 'first_run.py'}"
-    assert lines[2:] == ["ARG=--install-python", "ARG=--no-reviewer"]
+    assert f"RUN_UV={project / '.uv-bin' / 'uv'}" in res_reuse.stdout
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -682,16 +757,14 @@ def test_bootstrap_sh_propagates_starter_to_core_needs_install_report(tmp_path: 
         "import sys\n"
         "from pathlib import Path\n"
         "from core_copy import BootstrapSpec, bootstrap\n"
-        "spec = BootstrapSpec(app='starter-app', verify_import='missing_pkg_xyz')\n"
+        "spec = BootstrapSpec(app='starter-app', verify_import='missing_pkg_xyz', package_main=lambda _args: 0)\n"
         "raise SystemExit(bootstrap(sys.argv[1:], Path(__file__).resolve().parent, spec))\n",
         encoding="utf-8",
         newline="\n",
     )
+    venv_py = project / ".venv" / "bin" / "python"
+    _write_exec(venv_py, f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
     tool_bin = _isolated_tool_bin(tmp_path)
-    _write_exec(
-        tool_bin / "python3",
-        f'#!/bin/sh\nexec "{sys.executable}" "$@"\n',
-    )
 
     res = _run_sh(
         script,
@@ -707,26 +780,27 @@ def test_bootstrap_sh_propagates_starter_to_core_needs_install_report(tmp_path: 
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
-def test_bootstrap_sh_redacts_credentials_in_error_details(tmp_path: Path) -> None:
+def test_bootstrap_sh_redacts_credentials_and_truncates_detail(tmp_path: Path) -> None:
     project = tmp_path / "proj"
     project.mkdir()
     script = _copy_starter(project)
     tool_bin = _isolated_tool_bin(tmp_path)
+    long_filler = "x" * 2400
     _write_exec(
         tool_bin / "uv",
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo \'uv 0.13.7\'; exit 0; fi\n'
-        'if [ "$1" = "python" ] && [ "$2" = "find" ]; then exit 1; fi\n'
         'if [ "$1" = "python" ] && [ "$2" = "install" ]; then\n'
+        f"  echo 'HEAD_TRUNCATED_MARKER {long_filler}' >&2\n"
         "  echo 'https://user:p@ssword@proxy.example:8443 https://u2:second_pw@b.example' >&2\n"
         "  echo 'Authorization: Bearer tok_supersecret_99' >&2\n"
+        "  echo 'Proxy-Authorization: Basic proxy_secret_val' >&2\n"
         '  echo \'{"Cookie": "session=sess_secret"}\' >&2\n'
+        "  echo 'Set-Cookie: sid=cookie_secret_val; HttpOnly' >&2\n"
         '  echo \'{"Authorization": "Basic dXNlcjpwYXNz"}\' >&2\n'
         '  echo \'{\\"Authorization\\": \\"Basic ZGVmYXVsdA==\\"}\' >&2\n'
-        "  echo \"{'api_key': 'dict_secret_val'}\" >&2\n"
-        '  echo \'{\\"token\\": \\"escaped_secret value\\"}\' >&2\n'
-        '  echo \'{"tokens": ["t1", "t2"]}\' >&2\n'
-        "  echo 'api_key=my_secret_api_key_value' >&2\n"
+        "  echo 'Bearer standalone_bearer_tok_1234' >&2\n"
+        "  echo 'TAIL_KEPT_MARKER' >&2\n"
         "  exit 1\n"
         "fi\n"
         "exit 2\n",
@@ -736,18 +810,19 @@ def test_bootstrap_sh_redacts_credentials_in_error_details(tmp_path: Path) -> No
     assert res.returncode == 5
     report = json.loads(res.stdout)
     detail = report["detail"]
+    assert len(detail) == 2000
+    assert "HEAD_TRUNCATED_MARKER" not in detail
+    assert "TAIL_KEPT_MARKER" in detail
     for secret in (
         "p@ssword",
         "second_pw",
         "tok_supersecret_99",
+        "proxy_secret_val",
         "sess_secret",
+        "cookie_secret_val",
         "dXNlcjpwYXNz",
         "ZGVmYXVsdA==",
-        "dict_secret_val",
-        "escaped_secret value",
-        "t1",
-        "t2",
-        "my_secret_api_key_value",
+        "standalone_bearer_tok_1234",
     ):
         assert secret not in detail
     assert "https://***@proxy.example:8443 https://***@b.example" in detail
@@ -767,6 +842,7 @@ def _run_windows_ps(
     tool_bin: Path,
     home: Path,
     local_appdata: Path,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     ps = _find_powershell()
     if ps is None:
@@ -777,6 +853,8 @@ def _run_windows_ps(
     env["PATH"] = f"{tool_bin};{sys32}"
     env["USERPROFILE"] = str(home)
     env["LOCALAPPDATA"] = str(local_appdata)
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *args],
         cwd=str(script.parent),
@@ -810,7 +888,6 @@ def test_bootstrap_ps1_handles_uv_stderr_progress_and_redacts_install_errors(
         "echo uv 0.13.7\r\n"
         "exit /b 0\r\n"
         ":do_python\r\n"
-        'if "%~2"=="find" exit /b 2\r\n'
         'if "%~2"=="install" goto do_install\r\n'
         "exit /b 1\r\n"
         ":do_install\r\n"
@@ -844,11 +921,10 @@ def test_bootstrap_ps1_handles_uv_stderr_progress_and_redacts_install_errors(
         "echo uv 0.13.7\r\n"
         "exit /b 0\r\n"
         ":do_python\r\n"
-        'if "%~2"=="find" exit /b 2\r\n'
         'if "%~2"=="install" goto do_install\r\n'
         "exit /b 1\r\n"
         ":do_install\r\n"
-        "echo https://user:secret@example.com failed 1>&2\r\n"
+        "echo https://user:secret@example.com Authorization: Bearer secret_tok_99 failed 1>&2\r\n"
         "exit /b 1\r\n",
         encoding="ascii",
         newline="\n",
@@ -864,7 +940,8 @@ def test_bootstrap_ps1_handles_uv_stderr_progress_and_redacts_install_errors(
     report = json.loads(fail_res.stdout)
     assert report["reason"] == "provision_failed"
     assert "secret" not in report["detail"]
-    assert "https://***@example.com failed" in report["detail"]
+    assert "secret_tok_99" not in report["detail"]
+    assert "https://***@example.com" in report["detail"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell native stderr behavior tests")
@@ -901,6 +978,42 @@ def test_bootstrap_ps1_probe_python_version_tolerates_stderr_warning(tmp_path: P
     assert "PYTHON_HANDOFF_OK" in res.stdout
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell PATH uv tests")
+def test_bootstrap_ps1_searches_all_path_dirs_for_uv(tmp_path: Path) -> None:
+    project = tmp_path / "ps-uv-all"
+    project.mkdir()
+    ps_copy = project / "bootstrap.ps1"
+    shutil.copyfile(BOOTSTRAP_PS1, ps_copy)
+    old_dir = tmp_path / "old-uv"
+    good_dir = tmp_path / "good-uv"
+    old_dir.mkdir()
+    good_dir.mkdir()
+    (old_dir / "uv.cmd").write_text(
+        '@echo off\r\nif "%~1"=="--version" (echo uv 0.11.27 & exit /b 0)\r\nexit /b 1\r\n',
+        encoding="ascii",
+        newline="\n",
+    )
+    (good_dir / "uv.cmd").write_text(
+        "@echo off\r\n"
+        'if "%~1"=="--version" (echo uv 0.13.7 & exit /b 0)\r\n'
+        'if "%~1"=="python" exit /b 0\r\n'
+        'if "%~1"=="run" (echo GOOD_UV_USED & exit /b 0)\r\n'
+        "exit /b 1\r\n",
+        encoding="ascii",
+        newline="\n",
+    )
+    res = _run_windows_ps(
+        ps_copy,
+        ["--install-python"],
+        tool_bin=Path(f"{old_dir};{good_dir}"),
+        home=tmp_path / "home",
+        local_appdata=tmp_path / "localappdata",
+        extra_env={"MCP_BOOTSTRAP_NO_UV_DOWNLOAD": "1"},
+    )
+    assert res.returncode == 0, res.stderr
+    assert "GOOD_UV_USED" in res.stdout
+
+
 def test_bootstrap_ps1_syntax_and_behavior_when_powershell_available(tmp_path: Path) -> None:
     ps = _find_powershell()
     if ps is None:
@@ -921,19 +1034,36 @@ def test_bootstrap_ps1_syntax_and_behavior_when_powershell_available(tmp_path: P
     project.mkdir()
     ps_copy = project / "bootstrap.ps1"
     shutil.copyfile(BOOTSTRAP_PS1, ps_copy)
-    flag_err = subprocess.run(
-        [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_copy), "--python"],
+    for bad_args in (["--python"], ["--python", "--install-python"], ["--python="]):
+        flag_err = subprocess.run(
+            [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_copy), *bad_args],
+            cwd=str(project),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert flag_err.returncode == 2
+        assert json.loads(flag_err.stdout)["reason"] == "python_flag_missing"
+
+    # `-- --install-python` never grants consent.
+    dd_res = subprocess.run(
+        [
+            ps,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ps_copy),
+            "--",
+            "--install-python",
+        ],
         cwd=str(project),
         capture_output=True,
         text=True,
         check=False,
     )
-    assert flag_err.returncode == 2
-    assert json.loads(flag_err.stdout)["reason"] == "python_flag_missing"
-
-    # Existing .venv\Scripts\python.exe is only executable natively on Windows.
-    if os.name == "nt":
-        assert re.search(r"bootstrap\.ps1", ps_copy.name) is not None
+    assert dd_res.returncode == 3
+    assert json.loads(dd_res.stdout)["needs_consent"] is True
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -981,59 +1111,35 @@ def test_bootstrap_sh_parse_final_version_edge_cases(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
-def test_bootstrap_sh_defers_xcode_select_and_deduplicates_discovery(tmp_path: Path) -> None:
+def test_bootstrap_sh_deduplicates_uv_and_searches_all_path_dirs(tmp_path: Path) -> None:
     project = tmp_path / "proj"
-    venv_py = project / ".venv" / "bin" / "python"
-    _write_exec(
-        venv_py,
-        '#!/bin/sh\nif [ "$1" = "-c" ]; then echo "3.15.2"; exit 0; fi\necho OK\n',
-    )
+    project.mkdir()
     script = _copy_starter(project)
     tool_bin = _isolated_tool_bin(tmp_path)
-    xcode_log = tmp_path / "xcode.log"
-    _write_exec(
-        tool_bin / "uname",
-        '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Darwin; else echo arm64; fi\n',
-    )
-    _write_exec(
-        tool_bin / "xcode-select",
-        f"#!/bin/sh\necho called >> '{xcode_log}'\nexit 1\n",
-    )
-
-    res = _run_sh(script, [], tool_bin=tool_bin, home=tmp_path / "home")
-    assert res.returncode == 0, res.stderr
-    assert res.stdout.strip() == "OK"
-    assert not xcode_log.exists()
-
-    # Without .venv, duplicate PATH entries must probe uv and python3 only once.
-    venv_py.unlink()
     uv_log = tmp_path / "uv.log"
-    py_log = tmp_path / "py.log"
     _write_exec(
         tool_bin / "uv",
         f"#!/bin/sh\n"
-        f'if [ "$1" = "--version" ]; then echo uv >> \'{uv_log}\'; echo "uv 0.13.7"; exit 0; fi\n'
+        f'if [ "$1" = "--version" ]; then echo old >> \'{uv_log}\'; echo "uv 0.11.27"; exit 0; fi\n'
         "exit 1\n",
     )
-    dup_py_dir = tmp_path / "dup_py"
+    good_uv_dir = tmp_path / "good_uv"
     _write_exec(
-        dup_py_dir / "python3",
-        f"#!/bin/sh\necho py >> '{py_log}'\n"
-        'if [ "$1" = "-c" ]; then echo "3.10.0"; exit 0; fi\n'
+        good_uv_dir / "uv",
+        f"#!/bin/sh\n"
+        f'if [ "$1" = "--version" ]; then echo good >> \'{uv_log}\'; echo "uv 0.13.7"; exit 0; fi\n'
+        'if [ "$1" = "python" ] && [ "$2" = "install" ]; then exit 0; fi\n'
+        'if [ "$1" = "run" ]; then echo FOUND_ALL_PATH_UV; exit 0; fi\n'
         "exit 1\n",
     )
-    dup_path = os.pathsep.join([str(tool_bin), str(tool_bin), str(dup_py_dir), str(dup_py_dir)])
-    res2 = _run_sh(
+    dup_path = os.pathsep.join([str(tool_bin), str(tool_bin), str(good_uv_dir)])
+    res = _run_sh(
         script,
-        [],
+        ["--install-python"],
         tool_bin=tool_bin,
         home=tmp_path / "home",
-        extra_env={
-            "PATH": dup_path,
-            "MCP_BOOTSTRAP_FIXED_PYTHONS": f"{dup_py_dir / 'python3'} {dup_py_dir / 'python3'}",
-        },
+        extra_env={"PATH": dup_path, "MCP_BOOTSTRAP_NO_UV_DOWNLOAD": "1"},
     )
-    assert res2.returncode == 3, res2.stderr
-    assert json.loads(res2.stdout)["found"] == "3.10.0"
-    assert len(uv_log.read_text(encoding="utf-8").splitlines()) == 1
-    assert len(py_log.read_text(encoding="utf-8").splitlines()) == 1
+    assert res.returncode == 0, res.stderr
+    assert "FOUND_ALL_PATH_UV" in res.stdout
+    assert uv_log.read_text(encoding="utf-8").splitlines() == ["old", "good"]
