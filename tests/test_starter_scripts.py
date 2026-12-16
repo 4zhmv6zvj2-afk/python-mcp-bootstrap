@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -166,6 +167,35 @@ def test_bootstrap_ps1_structural_and_security_contract() -> None:
     assert "UV_NO_PROGRESS" in text
     assert "Redact-Text" in text
     assert r"([A-Za-z][A-Za-z0-9+.-]*://)\S*@" in text
+    ps1_next = (
+        r"powershell -NoProfile -ExecutionPolicy Bypass -File .\bootstrap.ps1 --install-python"
+    )
+    assert ps1_next in text
+    assert 'next          = ".\\bootstrap.ps1 --install-python"' not in text
+
+    # Both handoff paths must save, set ("ps1"), and restore MCP_BOOTSTRAP_STARTER in finally.
+    handoff_fn_match = re.search(
+        r"function Invoke-PythonHandoff\b.*?\r?\n\}\r?\n",
+        text,
+        re.DOTALL,
+    )
+    assert handoff_fn_match is not None
+    handoff_fn_body = handoff_fn_match.group(0)
+    assert "$prevStarter = $env:MCP_BOOTSTRAP_STARTER" in handoff_fn_body
+    assert '$env:MCP_BOOTSTRAP_STARTER = "ps1"' in handoff_fn_body
+    assert "$env:MCP_BOOTSTRAP_STARTER = $prevStarter" in handoff_fn_body
+    assert handoff_fn_body.index("finally") < handoff_fn_body.index(
+        "$env:MCP_BOOTSTRAP_STARTER = $prevStarter"
+    )
+
+    uv_run_idx = text.index("& $GoodUv run --no-project --python $PIN $EntrypointPath @RawArgs")
+    uv_handoff_block = text[uv_run_idx - 250 :]
+    assert "$prevStarter = $env:MCP_BOOTSTRAP_STARTER" in uv_handoff_block
+    assert '$env:MCP_BOOTSTRAP_STARTER = "ps1"' in uv_handoff_block
+    assert "$env:MCP_BOOTSTRAP_STARTER = $prevStarter" in uv_handoff_block
+    assert uv_handoff_block.index("finally") < uv_handoff_block.index(
+        "$env:MCP_BOOTSTRAP_STARTER = $prevStarter"
+    )
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -212,7 +242,7 @@ def test_bootstrap_sh_refuses_download_without_consent_when_python_missing(
     assert report["needs_consent"] is True
     assert report["required"] == ">=3.12"
     assert report["pin"] == core.PIN
-    assert "--install-python" in report["next"]
+    assert report["next"] == "./bootstrap.sh --install-python"
     assert not curl_log.exists()
 
 
@@ -238,6 +268,7 @@ def test_bootstrap_sh_reports_python_too_old_and_respects_double_dash(
     assert report["reason"] == "python_too_old"
     assert report["found"] == "3.9.6"
     assert report["needs_consent"] is True
+    assert report["next"] == "./bootstrap.sh --install-python"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -308,6 +339,7 @@ def test_bootstrap_sh_hands_off_to_existing_venv_and_forwards_flags(
         venv_py,
         "#!/bin/sh\n"
         'if [ "$1" = "-c" ]; then echo \'3.15.2\'; exit 0; fi\n'
+        "printf 'STARTER=%s\\n' \"${MCP_BOOTSTRAP_STARTER:-}\"\n"
         "printf 'ENTRY=%s\\n' \"$1\"\n"
         "shift\n"
         'for a in "$@"; do printf \'ARG=%s\\n\' "$a"; done\n',
@@ -323,8 +355,9 @@ def test_bootstrap_sh_hands_off_to_existing_venv_and_forwards_flags(
     )
     assert res.returncode == 0, res.stderr
     lines = res.stdout.splitlines()
-    assert lines[0] == f"ENTRY={project / 'first_run.py'}"
-    assert lines[1:] == [
+    assert lines[0] == "STARTER=sh"
+    assert lines[1] == f"ENTRY={project / 'first_run.py'}"
+    assert lines[2:] == [
         "ARG=--attach-antigravity",
         "ARG=--no-reviewer",
         "ARG=arg with spaces",
@@ -524,6 +557,7 @@ def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
         'if [ "$1" = "python" ] && [ "$2" = "find" ]; then exit 1; fi\n'
         'if [ "$1" = "python" ] && [ "$2" = "install" ]; then exit 0; fi\n'
         'if [ "$1" = "run" ]; then\n'
+        "  printf 'RUN_STARTER=%s\\n' \"${MCP_BOOTSTRAP_STARTER:-}\"\n"
         "  printf 'RUN_OK:%s\\n' \"$*\"\n"
         "  exit 0\n"
         "fi\n"
@@ -564,6 +598,7 @@ def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
         f"RUN_OK:run --no-project --python 3.15 {project / 'first_run.py'} --install-python --attach-antigravity --no-reviewer"
         in res.stdout
     )
+    assert "RUN_STARTER=sh" in res.stdout
 
     logged = uv_log.read_text(encoding="utf-8")
     assert "CMD=python install 3.15" in logged
@@ -579,6 +614,7 @@ def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
     )
     assert res_reuse.returncode == 0, res_reuse.stderr
     assert "RUN_OK:run --no-project --python 3.15" in res_reuse.stdout
+    assert "RUN_STARTER=sh" in res_reuse.stdout
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -591,6 +627,7 @@ def test_bootstrap_sh_hands_off_to_path_python_and_forwards_flags(tmp_path: Path
         tool_bin / "python3",
         "#!/bin/sh\n"
         'if [ "$1" = "-c" ]; then echo \'3.14.2\'; exit 0; fi\n'
+        "printf 'STARTER=%s\\n' \"${MCP_BOOTSTRAP_STARTER:-}\"\n"
         "printf 'ENTRY=%s\\n' \"$1\"\n"
         "shift\n"
         'for a in "$@"; do printf \'ARG=%s\\n\' "$a"; done\n',
@@ -604,8 +641,45 @@ def test_bootstrap_sh_hands_off_to_path_python_and_forwards_flags(tmp_path: Path
     )
     assert res.returncode == 0, res.stderr
     lines = res.stdout.splitlines()
-    assert lines[0] == f"ENTRY={project / 'first_run.py'}"
-    assert lines[1:] == ["ARG=--install-python", "ARG=--no-reviewer"]
+    assert lines[0] == "STARTER=sh"
+    assert lines[1] == f"ENTRY={project / 'first_run.py'}"
+    assert lines[2:] == ["ARG=--install-python", "ARG=--no-reviewer"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_propagates_starter_to_core_needs_install_report(tmp_path: Path) -> None:
+    """Handing off from bootstrap.sh to core.bootstrap() emits ./bootstrap.sh --install-python."""
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    script = _copy_starter(project)
+    shutil.copyfile(PKG_DIR / "core.py", project / "core_copy.py")
+    (project / "first_run.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from core_copy import BootstrapSpec, bootstrap\n"
+        "spec = BootstrapSpec(app='starter-app', verify_import='missing_pkg_xyz')\n"
+        "raise SystemExit(bootstrap(sys.argv[1:], Path(__file__).resolve().parent, spec))\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    tool_bin = _isolated_tool_bin(tmp_path)
+    _write_exec(
+        tool_bin / "python3",
+        f'#!/bin/sh\nexec "{sys.executable}" "$@"\n',
+    )
+
+    res = _run_sh(
+        script,
+        [],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+        extra_env={"MCP_BOOTSTRAP_STARTER": "ps1"},
+    )
+    assert res.returncode == 6, res.stderr
+    report = json.loads(res.stdout)
+    assert report["reason"] == "needs_install"
+    assert report["next"] == "./bootstrap.sh --install-python"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")

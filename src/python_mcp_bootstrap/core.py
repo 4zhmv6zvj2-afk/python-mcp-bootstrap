@@ -109,6 +109,11 @@ UV_SHA256: dict[str, tuple[str, str]] = {
 }
 _MAX_UV_ARCHIVE_BYTES = 128 * 1024 * 1024
 _NO_UV_DOWNLOAD_ENV = "MCP_BOOTSTRAP_NO_UV_DOWNLOAD"
+_STARTER_ENV_VAR = "MCP_BOOTSTRAP_STARTER"
+_SH_NEXT_COMMAND = "./bootstrap.sh --install-python"
+_PS1_NEXT_COMMAND = (
+    "powershell -NoProfile -ExecutionPolicy Bypass -File .\\bootstrap.ps1 --install-python"
+)
 UV_INSTALL = (
     "uv is not installed. Install it from the official instructions, then "
     "re-run with --install-python: "
@@ -940,6 +945,9 @@ class _Host(Protocol):
     @property
     def current_version(self) -> Version: ...
 
+    @property
+    def is_windows(self) -> bool: ...
+
     def venv_python(self, root: Path, venv_dir: str) -> Path: ...
 
     def find_uv(self, root: Path | None = None, uv_bin_dir: str = UV_BIN_DIR) -> str | None: ...
@@ -978,6 +986,10 @@ class _RealHost:
         if info.releaselevel == "final":
             return (info.major, info.minor, info.micro)
         return version_tuple(sys.version.split()[0]) or (0, 0, 0)
+
+    @property
+    def is_windows(self) -> bool:
+        return os.name == "nt"
 
     def venv_python(self, root: Path, venv_dir: str) -> Path:
         return venv_python(root, venv_dir)
@@ -1060,6 +1072,10 @@ class _HostOverrides:
     @property
     def current_version(self) -> Version:
         return self._current if self._current is not None else self._base.current_version
+
+    @property
+    def is_windows(self) -> bool:
+        return self._base.is_windows
 
     def venv_python(self, root: Path, venv_dir: str) -> Path:
         return self._base.venv_python(root, venv_dir)
@@ -1613,6 +1629,18 @@ def _parse_args(args: list[str], spec: BootstrapSpec, host: _Host) -> _ParsedArg
     return _ParsedArgs(cleaned=cleaned, override=override, consent=consent)
 
 
+def _next_command(root: Path, spec: BootstrapSpec, host: _Host) -> str:
+    """Return the copy-pasteable ``--install-python`` command for ``next``."""
+
+    starter = host.env.get(_STARTER_ENV_VAR, "").strip()
+    if starter == "sh" and (root / "bootstrap.sh").is_file():
+        return _SH_NEXT_COMMAND
+    if starter == "ps1" and (root / "bootstrap.ps1").is_file():
+        return _PS1_NEXT_COMMAND
+    python_cmd = "python" if host.is_windows else "python3"
+    return f"{python_cmd} {spec.entrypoint} --install-python"
+
+
 def bootstrap(
     args: list[str],
     root: Path,
@@ -1724,7 +1752,7 @@ def bootstrap(
                 pin=spec.pin,
                 needs_consent=True,
                 card=spec.repair_card,
-                next=f"python {spec.entrypoint} --install-python",
+                next=_next_command(root, spec, host),
             ).emit(host)
         if running >= spec.required and spec.verify_import is not None:
             return _outcome(
@@ -1736,7 +1764,7 @@ def bootstrap(
                 pin=spec.pin,
                 needs_consent=True,
                 card=spec.repair_card,
-                next=f"python {spec.entrypoint} --install-python",
+                next=_next_command(root, spec, host),
             ).emit(host)
         return _outcome(
             "python_too_old",
@@ -1746,7 +1774,7 @@ def bootstrap(
             pin=spec.pin,
             needs_consent=True,
             card=spec.card,
-            next=f"python {spec.entrypoint} --install-python",
+            next=_next_command(root, spec, host),
         ).emit(host)
 
     provisioned = _provision_outcome(root, spec, host, venv_state=venv_state)

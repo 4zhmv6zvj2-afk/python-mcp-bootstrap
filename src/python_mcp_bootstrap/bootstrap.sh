@@ -517,6 +517,7 @@ handoff_python() {
     py_exe="$1"
     shift
     cd "$ROOT"
+    export MCP_BOOTSTRAP_STARTER="sh"
     exec "$py_exe" "$ROOT/$ENTRYPOINT" "$@"
 }
 
@@ -872,4 +873,5 @@ if ! install_err=$("$GOOD_UV" python install "$PIN" 2>&1 >/dev/null); then
 fi
 
 cd "$ROOT"
+export MCP_BOOTSTRAP_STARTER="sh"
 exec "$GOOD_UV" run --no-project --python "$PIN" "$ROOT/$ENTRYPOINT" "$@"

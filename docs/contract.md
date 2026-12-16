@@ -153,6 +153,20 @@ stderr. Reports include `app` plus the keys used by consumers: `ok`,
 `next`, `tip`, `override`, `steps`, `interpreter`, `python_version`, and
 `ran_install`.
 
+When `bootstrap()` emits a consent or repair card (`python_too_old` or
+`needs_install`), `next` resolves in this order:
+
+1. `./bootstrap.sh --install-python` when `MCP_BOOTSTRAP_STARTER` (trimmed)
+   equals `"sh"` and `root / "bootstrap.sh"` exists as a file.
+2. `powershell -NoProfile -ExecutionPolicy Bypass -File .\bootstrap.ps1 --install-python`
+   when `MCP_BOOTSTRAP_STARTER` (trimmed) equals `"ps1"` and
+   `root / "bootstrap.ps1"` exists as a file.
+3. Otherwise, `python <entrypoint> --install-python` on Windows or
+   `python3 <entrypoint> --install-python` on POSIX.
+
+Unrecognized or unverified `MCP_BOOTSTRAP_STARTER` values are ignored safely and
+are never interpolated into `next` (nor is `sys.executable`).
+
 ## Zero-Python starter scripts (`bootstrap.sh` / `bootstrap.ps1`)
 
 Consumers may also vendor `bootstrap.sh` (POSIX `sh`, macOS/Linux) and
@@ -164,7 +178,8 @@ or `uv` pre-installed can bootstrap from scratch:
   2. Existing `uv` in `.uv-bin/`, `PATH`, `~/.local/bin`, `~/.cargo/bin` (plus `%LOCALAPPDATA%\uv` and WinGet links on Windows) at or above `UV_MIN_FOR_PIN` (reusing already-installed managed Python in `.uv-python` offline via `--no-python-downloads`).
   3. Existing usable Python `>= REQUIRED` (`/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `PATH`, Windows `py -3`, skipping Windows Store `WindowsApps` aliases).
 - macOS Xcode-popup rule: `/usr/bin/python3` is never invoked unless `xcode-select -p` exits `0`.
-- Without `--install-python`: downloads nothing, prints the typed consent JSON (`python_too_old` or `python_missing`, `needs_consent: true`, `card`, `pin`, `required`, `next`), and exits `3`.
+- Without `--install-python`: downloads nothing, prints the typed consent JSON (`python_too_old` or `python_missing`, `needs_consent: true`, `card`, `pin`, `required`, `next`), and exits `3`. `bootstrap.sh` emits `"./bootstrap.sh --install-python"`, and `bootstrap.ps1` emits `"powershell -NoProfile -ExecutionPolicy Bypass -File .\bootstrap.ps1 --install-python"`.
+- On handoff to `<ENTRYPOINT>`: `bootstrap.sh` exports `MCP_BOOTSTRAP_STARTER="sh"` right before `exec` on both direct Python (`handoff_python`) and `uv run` handoff paths; `bootstrap.ps1` sets `MCP_BOOTSTRAP_STARTER="ps1"` across both `Invoke-PythonHandoff` and the final `uv run` handoff and restores any prior value in `finally`, so downstream `bootstrap()` consent/repair cards preserve the active starter's `next` command.
 - With `--install-python`: if no `uv >= UV_MIN_FOR_PIN` is present, downloads the pinned `uv` release archive (or returns `needs_uv` exit `4` with `tip` on non-glibc / musl Linux rather than downloading a glibc binary), verifies its SHA-256 against the embedded manifest (never `curl | sh` or `irm | iex`), extracts `uv` into `.uv-bin/`, runs `uv python install <PIN>` into `.uv-python`, and hands off via `uv run --no-project --python <PIN> <ENTRYPOINT> <forwarded args>`.
 
 ## Non-negotiable safety properties
