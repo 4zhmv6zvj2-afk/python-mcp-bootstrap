@@ -16,7 +16,7 @@ arguments plus a `BootstrapSpec`:
 | `package_main` | In-process continuation when already on a good interpreter. Required when continuing in-process: a missing continuation raises `ValueError`, never a silent re-exec | `None` |
 | `required` | Minimum final interpreter version | `(3, 12, 0)` |
 | `pin` | Plain final interpreter version (`X[.Y[.Z]]`) installed after consent; must be at or above `required` | `3.15` |
-| `install_args` | Arguments to `uv pip install`; path-like entries, PEP 508 `@` targets, and `file:` / VCS `+file:` URLs must not be absolute, Windows-rooted, or contain `..`, including `--flag=VALUE` values and attached short values (`-t/tmp/x`, `-ffile:///...`); `--target`, `--prefix`, `--root`, `--python`, `--system`, and `--break-system-packages` (and `-t`, `-p` short forms) are reserved | `("-e", ".")` |
+| `install_args` | Arguments to `uv pip install`; path-like entries, PEP 508 `@` targets, and `file:` / VCS `+file:` URLs must not be absolute, Windows-rooted, or contain `..`, including `--flag=VALUE` values, two-token `-C KEY=VALUE` / `--config-setting*` values, and attached short values (`-t/tmp/x`, `-ffile:///...`); `--target`, `--prefix`, `--root`, `--python`, `--system`, and `--break-system-packages` (and `-t`, `-p` short forms) are reserved | `("-e", ".")` |
 | `requirements` | Optional project-relative, hash-pinned requirement files. Validated for existence before moving `.venv` or starting any subprocess (returning `runtime_requirements_failed`, exit `5`, if missing), then installed with `uv pip install --require-hashes -r <file>` before the project install, which then runs with `--no-deps` | `()` |
 | `build_requirements` | Optional project-relative, hash-pinned PEP 517 build requirement files. Validated for existence before provisioning, installed with `uv pip install --require-hashes -r <file>` before runtime `requirements`, and causes the project install to run with `--no-build-isolation` and `--no-deps` | `()` |
 | `verify_import` | Module imported, in isolated mode, to verify the install; must be dotted identifiers and must not contain Python keywords | `None` |
@@ -196,7 +196,8 @@ or `uv` pre-installed can bootstrap from scratch without hunting system Python:
 - Bootstrap paths, `build_requirements` files, `requirements` files, and path-like `install_args` are
   project-local: absolute, Windows-rooted, `file:` / VCS `+file:` URLs, PEP 508
   `@` targets, and `..` values are rejected, whether they are separate
-  arguments, `--flag=VALUE` values, or attached to a short flag (`-t/tmp/x`,
+  arguments, `--flag=VALUE` values, two-token `-C KEY=VALUE` /
+  `--config-setting*` values, or attached to a short flag (`-t/tmp/x`,
   `-ffile:///...`). Venv-redirecting flags (`--target`, `--prefix`, `--root`,
   `--python`, `--system`, `--break-system-packages`, `-t`, `-p`) are rejected.
 - Path checks are lexical: they do not resolve symlinks. A symlink inside the

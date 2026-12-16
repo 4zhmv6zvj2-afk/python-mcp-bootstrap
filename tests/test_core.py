@@ -544,6 +544,10 @@ def test_spec_allows_project_local_and_url_install_args() -> None:
         "-e.",
         "-vU",
         "-Ckey=value",
+        "-C",
+        "key=value",
+        "-b",
+        "requirements-build.txt",
         "-f",
         "dist/wheels",
         "dist/example_mcp.whl",
@@ -557,6 +561,28 @@ def test_spec_allows_project_local_and_url_install_args() -> None:
         "example-mcp",
     )
     assert BootstrapSpec(app="example-mcp", install_args=args).install_args == args
+    assert BootstrapSpec(app="example-mcp", install_args=("-C",)).install_args == ("-C",)
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ("-C", "key=file:///tmp/x"),
+        ("-vC", "key=file:///tmp/x"),
+        ("-C", "key=../outside"),
+        ("-C", "key=/tmp/x"),
+        ("-C", "--target=/tmp/x"),
+        ("-C", "--system"),
+        ("--config-setting", "build-dir=/tmp/outside"),
+        ("--config-settings", "key=file:///tmp/x"),
+        ("--config-settings-package", "pkg:key=file:///tmp/x"),
+    ],
+)
+def test_spec_rejects_two_token_config_install_args_that_escape(
+    bad_args: tuple[str, ...],
+) -> None:
+    with pytest.raises(ValueError, match="install_args"):
+        BootstrapSpec(app="example-mcp", install_args=bad_args)
 
 
 def test_spec_rejects_invalid_install_args_container_and_elements() -> None:
@@ -672,6 +698,16 @@ def test_redact_handles_case_expanding_unicode_prefixes(text: str) -> None:
     assert "***" in masked
     for secret in ("topsecret_token_99", "urlpw"):
         assert secret not in masked
+
+
+def test_redact_tail_truncates_to_2000_chars() -> None:
+    raw = "HEAD_MARKER " + "x" * 2100 + " https://user:pw@example.com TAIL_MARKER"
+    masked = core._redact(raw)
+    assert len(masked) == 2000
+    assert "HEAD_MARKER" not in masked
+    assert "TAIL_MARKER" in masked
+    assert "pw" not in masked
+    assert "https://***@example.com" in masked
 
 
 def test_redact_command_masks_argv_tokens() -> None:

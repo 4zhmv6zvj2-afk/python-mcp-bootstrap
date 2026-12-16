@@ -1040,6 +1040,7 @@ def test_utf16_and_directory_pin_file_return_pin_write_failed(tmp_path: Path) ->
     )
     assert res_utf16["ok"] is False
     assert res_utf16["reason"] == "pin_write_failed"
+    assert res_utf16["detail"]
     assert list(tmp_path.glob(".*.tmp")) == []
 
     (tmp_path / ".python-version").unlink()
@@ -1083,6 +1084,99 @@ def test_floor_is_312_and_accepts_a_312_interpreter(tmp_path: Path) -> None:
     spec = _spec(package_main=lambda args: seen.append(args) or 0, verify_import=None)
     assert bootstrap([], tmp_path, spec, current=(3, 12, 13)) == 0
     assert seen == [[]]
+
+
+def test_requirements_are_installed_before_the_project_with_no_deps(tmp_path: Path) -> None:
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
+    spec = _spec(requirements=("requirements-runtime.txt",))
+    runner = RunRecorder()
+
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        spec,
+        exec_fn=ExecRecorder(),
+        run=runner,
+        uv="/fake/uv",
+        current=(3, 11, 13),
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert code == 0
+    commands = runner.commands
+    requirements_command = next(command for command in commands if "--require-hashes" in command)
+    project_command = next(command for command in commands if "--no-deps" in command)
+    assert "-r requirements-runtime.txt" in requirements_command
+    assert "--python" in requirements_command
+    assert "--no-build-isolation" not in project_command
+    assert commands.index(requirements_command) < commands.index(project_command)
+    assert "-e ." in project_command
+
+
+def test_empty_requirements_keep_the_single_phase_install(tmp_path: Path) -> None:
+    runner = RunRecorder()
+
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        _spec(),
+        exec_fn=ExecRecorder(),
+        run=runner,
+        uv="/fake/uv",
+        current=(3, 11, 13),
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert code == 0
+    assert not any("--require-hashes" in command for command in runner.commands)
+    assert not any("--no-deps" in command for command in runner.commands)
+
+
+def test_build_requirements_alone_passes_no_deps_and_no_build_isolation(tmp_path: Path) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    spec = _spec(build_requirements=("requirements-build.txt",))
+    runner = RunRecorder()
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    project_argv = next(call[0] for call in runner.calls if "-e" in call[0])
+    assert "--no-deps" in project_argv
+    assert "--no-build-isolation" in project_argv
+
+
+def test_backwards_compat_build_requirements_in_requirements_and_install_args(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
+    spec = _spec(
+        requirements=("requirements-build.txt", "requirements-runtime.txt"),
+        install_args=("--no-build-isolation", "-e", "."),
+    )
+    runner = RunRecorder()
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    commands = runner.commands
+    req_command = next(command for command in commands if "--require-hashes" in command)
+    assert "-r requirements-build.txt -r requirements-runtime.txt" in req_command
+    project_argv = next(call[0] for call in runner.calls if "-e" in call[0])
+    assert "--no-deps" in project_argv
+    assert project_argv.count("--no-build-isolation") == 1
 
 
 def test_requirements_and_build_requirements_flow(
@@ -1404,6 +1498,34 @@ def test_post_handoff_reentry_verify_behavior_and_symlink_safety(
     assert any("example_mcp" in cmd for cmd in runner_sym.commands)
 
 
+def test_handoff_token_is_popped_before_continuation_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_MCP_BOOTSTRAP_HANDED_OFF`` must be gone before ``continuation`` runs."""
+
+    observed_handoff: list[str | None] = []
+    observed_interpreter: list[str | None] = []
+
+    spec = _spec()
+    python = _fake_venv(tmp_path, spec)
+    monkeypatch.setenv(spec.env_var, str(python))
+    monkeypatch.setenv(core._HANDOFF_ENV_VAR, spec.env_var)
+    monkeypatch.setattr(core.sys, "executable", str(python))
+
+    def main(args: list[str]) -> int:
+        assert args == ["--python=/not-a-flag"]
+        observed_handoff.append(os.environ.get(core._HANDOFF_ENV_VAR))
+        observed_interpreter.append(os.environ.get(spec.env_var))
+        return 0
+
+    code = bootstrap(["--python=/not-a-flag"], tmp_path, spec, main_fn=main)
+
+    assert code == 0
+    assert observed_handoff == [None]
+    assert observed_interpreter == [str(python)]
+    assert core._HANDOFF_ENV_VAR not in os.environ
+
+
 def test_handoff_leaves_unrelated_app_reentry_token_intact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1493,6 +1615,11 @@ def test_next_command_direct_python_fallback_respects_os(
             "bootstrap.ps1",
             "powershell -NoProfile -ExecutionPolicy Bypass -File .\\bootstrap.ps1 --install-python",
         ),
+        (
+            " ps1 ",
+            "bootstrap.ps1",
+            "powershell -NoProfile -ExecutionPolicy Bypass -File .\\bootstrap.ps1 --install-python",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -1522,31 +1649,137 @@ def test_next_command_propagates_allowlisted_starter_when_root_file_exists(
     assert report["next"] == expected_next
 
 
-@pytest.mark.parametrize("bad_starter", ["", "sh; rm -rf /", "PS1", "../bootstrap.sh"])
 @pytest.mark.parametrize("is_windows", [False, True])
-def test_next_command_ignores_untrusted_starter_and_missing_files(
+@pytest.mark.parametrize(
+    ("starter_env", "create_other_starter", "create_dir_instead"),
+    [
+        ("sh", False, False),
+        ("sh", True, False),
+        ("sh", False, True),
+        ("ps1", False, False),
+        ("ps1", True, False),
+        ("ps1", False, True),
+    ],
+)
+def test_next_command_falls_back_when_starter_file_missing_or_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    is_windows: bool,
+    starter_env: str,
+    create_other_starter: bool,
+    create_dir_instead: bool,
+) -> None:
+    """Missing starter file (or a directory at that name) falls back to direct Python."""
+
+    wanted = "bootstrap.sh" if starter_env == "sh" else "bootstrap.ps1"
+    other = "bootstrap.ps1" if starter_env == "sh" else "bootstrap.sh"
+
+    expected_py = "python" if is_windows else "python3"
+    for scenario, expected_code in (
+        ("python_too_old", 3),
+        ("needs_install_running", 6),
+        ("needs_install_repair", 6),
+    ):
+        proj = tmp_path / scenario
+        proj.mkdir()
+        if create_dir_instead:
+            (proj / wanted).mkdir()
+        if create_other_starter:
+            (proj / other).write_text("# other starter\n", encoding="utf-8", newline="\n")
+        code, report = _run_next_scenario(
+            proj,
+            scenario,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+            is_windows=is_windows,
+            starter_env=starter_env,
+        )
+        assert code == expected_code
+        assert report["next"] == f"{expected_py} first_run.py --install-python"
+
+
+@pytest.mark.parametrize(
+    ("starter_env", "starter_file"),
+    [("sh", "bootstrap.sh"), ("ps1", "bootstrap.ps1")],
+)
+def test_next_command_ignores_dangling_starter_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    starter_env: str,
+    starter_file: str,
+) -> None:
+    """A dangling starter symlink at root must not satisfy the root-file check."""
+
+    link = tmp_path / starter_file
+    try:
+        link.symlink_to(tmp_path / "missing-target")
+    except OSError:
+        pytest.skip("symlinks are unavailable in this environment")
+
+    code, report = _run_next_scenario(
+        tmp_path,
+        "python_too_old",
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+        is_windows=False,
+        starter_env=starter_env,
+    )
+    assert code == 3
+    assert report["next"] == "python3 first_run.py --install-python"
+
+
+@pytest.mark.parametrize(
+    "bad_starter",
+    [
+        "",
+        "   ",
+        "sh; rm -rf /",
+        "ps1 && calc",
+        "cmd",
+        "bash",
+        "PS1",
+        "SH",
+        "../bootstrap.sh",
+    ],
+)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_next_command_ignores_untrusted_starter_values_and_never_interpolates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     bad_starter: str,
     is_windows: bool,
 ) -> None:
-    (tmp_path / "bootstrap.sh").write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
-    (tmp_path / "bootstrap.ps1").write_text("# ps1\n", encoding="utf-8", newline="\n")
+    """Untrusted MCP_BOOTSTRAP_STARTER values and sys.executable never enter report['next']."""
+
     expected_py = "python" if is_windows else "python3"
     weird_exe = "/untrusted/executable/python-custom"
-    code, report = _run_next_scenario(
-        tmp_path,
-        "python_too_old",
-        monkeypatch=monkeypatch,
-        capsys=capsys,
-        is_windows=is_windows,
-        starter_env=bad_starter,
-        executable=weird_exe,
-    )
-    assert code == 3
-    assert report["next"] == f"{expected_py} first_run.py --install-python"
-    assert weird_exe not in report["next"]
+
+    for scenario, expected_code in (
+        ("python_too_old", 3),
+        ("needs_install_running", 6),
+        ("needs_install_repair", 6),
+    ):
+        proj = tmp_path / scenario
+        proj.mkdir()
+        (proj / "bootstrap.sh").write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+        (proj / "bootstrap.ps1").write_text("# ps1\n", encoding="utf-8", newline="\n")
+        code, report = _run_next_scenario(
+            proj,
+            scenario,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+            is_windows=is_windows,
+            starter_env=bad_starter,
+            executable=weird_exe,
+        )
+        assert code == expected_code
+        assert report["next"] == f"{expected_py} first_run.py --install-python"
+        assert weird_exe not in report["next"]
+        if bad_starter.strip():
+            assert bad_starter.strip() not in report["next"]
 
 
 def test_uv_version_probe_is_cached_across_resolution_and_failure_tip(

@@ -233,5 +233,4 @@ def test_import_helper_stays_in_the_one_core_file() -> None:
         return found
 
     assert "bootstrap" not in calls("provision")
-    if "_provision_outcome" in functions:
-        assert "bootstrap" not in calls("_provision_outcome")
+    assert "bootstrap" not in calls("_provision_outcome")

@@ -151,6 +151,9 @@ def _escapes_project(value: str) -> bool:
 _RESERVED_LONG_FLAGS = frozenset(
     {"--target", "--prefix", "--root", "--python", "--system", "--break-system-packages"}
 )
+_CONFIG_LONG_FLAGS = frozenset(
+    {"--config-setting", "--config-settings", "--config-settings-package"}
+)
 _VALUE_SHORT_FLAGS = frozenset({"e", "r", "c", "b", "f", "i", "C"})
 _FILE_URL = re.compile(r"(?i)^(?:[a-z0-9.+-]+\+)?file:")
 
@@ -167,12 +170,24 @@ def _require_project_install_args(values: object) -> None:
     """Keep consumer-supplied install arguments inside the project venv."""
     if isinstance(values, str) or not isinstance(values, (tuple, list)):
         raise ValueError(f"install_args must be a sequence of strings: {values!r}")
+    expect_config_value = False
     for value in values:
         if not isinstance(value, str):
             raise ValueError(f"install_args must be strings: {value!r}")
+        if expect_config_value:
+            expect_config_value = False
+            parts = value.split("=")[1:] if "=" in value else []
+            if _is_unsafe_install_value(value) or any(_is_unsafe_install_value(p) for p in parts):
+                raise ValueError(f"install_args must stay inside the project: {value!r}")
+            if not value.startswith("-"):
+                continue
         if value.startswith("--"):
-            if value.split("=", 1)[0] in _RESERVED_LONG_FLAGS:
+            name = value.split("=", 1)[0]
+            if name in _RESERVED_LONG_FLAGS:
                 raise ValueError(f"install_args must not redirect the install: {value!r}")
+            if name in _CONFIG_LONG_FLAGS and "=" not in value:
+                expect_config_value = True
+                continue
             if any(_is_unsafe_install_value(part) for part in value.split("=")[1:]):
                 raise ValueError(f"install_args must stay inside the project: {value!r}")
         elif value.startswith("-"):
@@ -188,12 +203,16 @@ def _require_project_install_args(values: object) -> None:
                     raise ValueError(f"install_args must stay inside the project: {value!r}")
                 if ch in _VALUE_SHORT_FLAGS:
                     tail = cluster[idx + 1 :]
-                    parts = tail.split("=")[1:] if "=" in tail else []
-                    if tail and (
-                        _is_unsafe_install_value(tail)
-                        or any(_is_unsafe_install_value(p) for p in parts)
-                    ):
-                        raise ValueError(f"install_args must stay inside the project: {value!r}")
+                    if not tail:
+                        expect_config_value = ch == "C"
+                    else:
+                        parts = tail.split("=")[1:] if "=" in tail else []
+                        if _is_unsafe_install_value(tail) or any(
+                            _is_unsafe_install_value(p) for p in parts
+                        ):
+                            raise ValueError(
+                                f"install_args must stay inside the project: {value!r}"
+                            )
                     break
         elif _is_unsafe_install_value(value):
             raise ValueError(f"install_args must stay inside the project: {value!r}")
@@ -273,7 +292,7 @@ def _redact(text: str) -> str:
     """Mask URL userinfo, auth/cookie headers, and Bearer tokens in diagnostics."""
     for pattern, replacement in _REDACT_PATTERNS:
         text = pattern.sub(replacement, text)
-    return text
+    return text[-2000:] if len(text) > 2000 else text
 
 
 def _redact_command(command: list[str]) -> list[str]:
