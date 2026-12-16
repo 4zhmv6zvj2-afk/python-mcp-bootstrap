@@ -294,7 +294,9 @@ _VALUE_LONG_FLAGS = frozenset(
         "--extra-index-url",
         "--requirement",
         "--constraint",
+        "--config-setting",
         "--config-settings",
+        "--config-settings-package",
         "--only-binary",
         "--no-binary",
         "--upgrade-strategy",
@@ -302,11 +304,25 @@ _VALUE_LONG_FLAGS = frozenset(
 )
 
 
-_FILE_URL = re.compile(r"(?i)^file(?:\+[a-z0-9.]+)?:")
+_FILE_URL = re.compile(r"(?i)^(?:[a-z0-9.+-]+\+)?file:")
 
 
 _RESERVED_SHORT_FLAGS = frozenset({"t", "p"})
-_VALUE_SHORT_FLAGS = frozenset({"e", "r", "c", "f", "i", "C"})
+_VALUE_SHORT_FLAGS = frozenset({"e", "r", "c", "b", "f", "i", "C"})
+
+
+def _is_unsafe_install_value(value: str) -> bool:
+    """True when an install value names a local file/VCS-file URL or escapes the project."""
+
+    stripped = value.strip()
+    if _FILE_URL.match(stripped) or _escapes_project(stripped):
+        return True
+    head, sep, tail = stripped.partition("@")
+    if sep and "://" not in head:
+        target = tail.strip()
+        if _FILE_URL.match(target) or _escapes_project(target):
+            return True
+    return False
 
 
 def _short_flag_problem(value: str) -> bool:
@@ -317,13 +333,34 @@ def _short_flag_problem(value: str) -> bool:
     """
 
     cluster = value[1:]
-    if "://" not in value and ("/" in cluster or "\\" in cluster or ".." in cluster):
-        return True
-    for char in cluster:
+    for idx, char in enumerate(cluster):
+        if (
+            char in ("/", "\\", ":")
+            or cluster.startswith("..", idx)
+            or cluster.lower().startswith("file:", idx)
+        ):
+            return True
         if char in _RESERVED_SHORT_FLAGS:
             return True
         if char in _VALUE_SHORT_FLAGS:
+            tail = cluster[idx + 1 :]
+            if not tail:
+                return False
+            if _is_unsafe_install_value(tail):
+                return True
+            if "=" in tail:
+                return any(_is_unsafe_install_value(part) for part in tail.split("=")[1:])
             return False
+    return "/" in cluster or "\\" in cluster or ".." in cluster
+
+
+def _short_flag_expects_config_value(value: str) -> bool:
+    """True when a short flag ends with ``-C`` expecting ``KEY=VALUE`` next."""
+
+    cluster = value[1:]
+    for idx, char in enumerate(cluster):
+        if char in _VALUE_SHORT_FLAGS:
+            return char == "C" and not cluster[idx + 1 :]
     return False
 
 
@@ -341,11 +378,18 @@ def _require_project_install_args(values: object) -> None:
 
     if isinstance(values, str) or not isinstance(values, (tuple, list)):
         raise ValueError(f"install_args must be a sequence of strings: {values!r}")
+    expect_config_value = False
     for value in values:
         if not isinstance(value, str):
             raise ValueError(f"install_args must be strings: {value!r}")
-        if _FILE_URL.match(value):
-            raise ValueError(f"install_args must not use a local file: URL: {value!r}")
+        if expect_config_value:
+            expect_config_value = False
+            if _is_unsafe_install_value(value) or any(
+                _is_unsafe_install_value(part) for part in value.split("=")[1:]
+            ):
+                raise ValueError(f"install_args must stay inside the project: {value!r}")
+            if not value.startswith("-"):
+                continue
         if value.startswith("-"):
             if value.startswith("--"):
                 name = value.split("=", 1)[0]
@@ -359,11 +403,12 @@ def _require_project_install_args(values: object) -> None:
                     raise ValueError(
                         f"install_args must not redirect or escape the project: {value!r}"
                     )
+                expect_config_value = _short_flag_expects_config_value(value)
                 embedded = []
-            if any(_FILE_URL.match(part) or _escapes_project(part) for part in embedded):
+            if any(_is_unsafe_install_value(part) for part in embedded):
                 raise ValueError(f"install_args must stay inside the project: {value!r}")
             continue
-        if _escapes_project(value):
+        if _is_unsafe_install_value(value):
             raise ValueError(f"install_args must stay inside the project: {value!r}")
 
 
@@ -728,6 +773,21 @@ _EXIT_CODES: dict[str | None, int] = {
 }
 
 
+def _is_linux_glibc() -> bool:
+    """True when the Linux host uses glibc rather than musl or another libc."""
+
+    confstr = getattr(os, "confstr", None)
+    if callable(confstr):
+        try:
+            value = confstr("CS_GNU_LIBC_VERSION")
+        except (OSError, ValueError):
+            value = None
+        if isinstance(value, str) and value and "glibc" in value.lower():
+            return True
+    libc_name, _ = _lazy("platform").libc_ver()
+    return str(libc_name).lower() == "glibc"
+
+
 def _current_platform_key() -> str | None:
     """Return the pinned uv release platform key for the current OS and CPU."""
 
@@ -740,6 +800,8 @@ def _current_platform_key() -> str | None:
             return "darwin-x86_64"
         return None
     if plat.startswith("linux"):
+        if not _is_linux_glibc():
+            return None
         if machine in {"x86_64", "amd64"}:
             return "linux-x86_64"
         if machine in {"aarch64", "arm64"}:
@@ -1097,6 +1159,7 @@ class _ParsedArgs:
     cleaned: list[str]
     override: str | None
     consent: bool
+    handed_off: bool = False
 
 
 def _sanitize_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1315,7 +1378,7 @@ def _provision_outcome(
                 )
             uv = fresh_uv
 
-    if need_venv and venv_path.exists():
+    if need_venv and (venv_path.exists() or venv_path.is_symlink()):
         try:
             _move_aside(venv_path, rename=host.rename)
         except OSError as exc:
@@ -1409,12 +1472,17 @@ def _provision_outcome(
     if need_venv:
         pin_path = root / spec.pin_file
         wanted = spec.pin + "\n"
+        temporary = pin_path.with_name(f".{pin_path.name}.{os.getpid()}.tmp")
         try:
             if not pin_path.is_file() or pin_path.read_text(encoding="utf-8") != wanted:
-                temporary = pin_path.with_name(pin_path.name + ".tmp")
                 temporary.write_text(wanted, encoding="utf-8")
                 os.replace(temporary, pin_path)
         except (OSError, UnicodeError) as exc:
+            try:
+                if temporary.exists():
+                    temporary.unlink()
+            except OSError:
+                pass
             return _provision_failure("pin_write_failed", spec, detail=str(exc), steps=steps)
 
     return _outcome(
@@ -1498,10 +1566,21 @@ def _handed_off(spec: BootstrapSpec, host: _Host) -> bool:
     return bool(recorded) and Path(recorded).is_file()
 
 
+def _normalize_interpreter_path(value: str) -> str:
+    """Normalize an interpreter path by resolving only its parent directory."""
+
+    expanded = Path(os.path.abspath(value))
+    try:
+        parent = expanded.parent.resolve()
+    except OSError:
+        parent = expanded.parent
+    return os.path.normcase(str(parent / expanded.name))
+
+
 def _parse_args(args: list[str], spec: BootstrapSpec, host: _Host) -> _ParsedArgs | _Outcome:
     if host.env.get(_HANDOFF_ENV_VAR) == spec.env_var:
         host.env.pop(_HANDOFF_ENV_VAR, None)
-        return _ParsedArgs(cleaned=list(args), override=None, consent=False)
+        return _ParsedArgs(cleaned=list(args), override=None, consent=False, handed_off=True)
 
     cleaned: list[str] = []
     override: str | None = None
@@ -1597,7 +1676,17 @@ def bootstrap(
 
     running_has_app = True
     if running >= spec.required and spec.verify_import is not None:
-        running_has_app = _installed(Path(host.executable), spec, root, dict(host.env), host.run)
+        recorded = host.env.get(spec.env_var, "").strip()
+        same_handed_off_interpreter = (
+            parsed.handed_off
+            and bool(recorded)
+            and _normalize_interpreter_path(host.executable)
+            == _normalize_interpreter_path(recorded)
+        )
+        if not same_handed_off_interpreter:
+            running_has_app = _installed(
+                Path(host.executable), spec, root, dict(host.env), host.run
+            )
 
     if running >= spec.required and running_has_app:
         if continuation is not None:
