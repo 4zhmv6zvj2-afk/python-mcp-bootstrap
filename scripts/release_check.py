@@ -31,10 +31,7 @@ _CORE_CONSTANT_NAMES = frozenset(
     {
         "PIN",
         "REQUIRED",
-        "UV_VERSION",
         "UV_MIN_FOR_PIN",
-        "UV_DOWNLOAD_BASE",
-        "UV_SHA256",
         "_SH_NEXT_COMMAND",
         "_PS1_NEXT_COMMAND",
     }
@@ -42,10 +39,7 @@ _CORE_CONSTANT_NAMES = frozenset(
 _REQUIRED_CORE_SYNC_KEYS = (
     "PIN",
     "REQUIRED",
-    "UV_VERSION",
     "UV_MIN_FOR_PIN",
-    "UV_DOWNLOAD_BASE",
-    "UV_SHA256",
     "_SH_NEXT_COMMAND",
     "_PS1_NEXT_COMMAND",
 )
@@ -561,7 +555,7 @@ def check_uv_manifest_sync(
     *,
     _core: _CoreConstants | None = None,
 ) -> list[str]:
-    """Verify Starter Scripts agree with ``core.py`` on defaults, uv manifest, and next commands."""
+    """Verify Starter Scripts agree with ``core.py`` and each other on defaults and manifests."""
 
     pkg_dir = root / "src" / "python_mcp_bootstrap"
     core_path = pkg_dir / "core.py"
@@ -589,24 +583,6 @@ def check_uv_manifest_sync(
     if req is None or uv_min is None:
         return ["core.py REQUIRED and UV_MIN_FOR_PIN must be 3-int version tuples"]
 
-    raw_sha = core_vals["UV_SHA256"]
-    if not isinstance(raw_sha, dict):
-        return ["core.py UV_SHA256 must be a mapping"]
-    uv_sha256: dict[str, tuple[str, str]] = {}
-    for plat in (*_SH_PLATFORMS, *_PS1_PLATFORMS):
-        entry = raw_sha.get(plat)
-        if (
-            not isinstance(entry, tuple)
-            or len(entry) != 2
-            or not isinstance(entry[0], str)
-            or not isinstance(entry[1], str)
-        ):
-            errors.append(f"core.py UV_SHA256 is missing or invalid for {plat}")
-        else:
-            uv_sha256[plat] = (entry[0], entry[1])
-    if errors:
-        return errors
-
     sh_vals = _extract_shell_vars(sh_path)
     ps1_vals = _extract_ps1_vars(ps1_path)
     core_floor = f"{req[0]}.{req[1]}" if req[2] == 0 else f"{req[0]}.{req[1]}.{req[2]}"
@@ -617,18 +593,9 @@ def check_uv_manifest_sync(
             errors.append(f"{label} PIN {vals.get('PIN')!r} != core {core_vals['PIN']!r}")
         if vals.get("REQUIRED") != core_floor:
             errors.append(f"{label} REQUIRED {vals.get('REQUIRED')!r} != core {core_floor!r}")
-        if vals.get("UV_VERSION") != core_vals["UV_VERSION"]:
-            errors.append(
-                f"{label} UV_VERSION {vals.get('UV_VERSION')!r} != core {core_vals['UV_VERSION']!r}"
-            )
         if vals.get("UV_MIN_FOR_PIN") != core_uv_min:
             errors.append(
                 f"{label} UV_MIN_FOR_PIN {vals.get('UV_MIN_FOR_PIN')!r} != core {core_uv_min!r}"
-            )
-        if vals.get("UV_DOWNLOAD_BASE") != core_vals["UV_DOWNLOAD_BASE"]:
-            errors.append(
-                f"{label} UV_DOWNLOAD_BASE {vals.get('UV_DOWNLOAD_BASE')!r} "
-                f"!= core {core_vals['UV_DOWNLOAD_BASE']!r}"
             )
 
     if sh_vals.get("NEXT_COMMAND") != core_vals["_SH_NEXT_COMMAND"]:
@@ -642,22 +609,33 @@ def check_uv_manifest_sync(
             f"!= core {core_vals['_PS1_NEXT_COMMAND']!r}"
         )
 
+    for key in ("UV_VERSION", "UV_DOWNLOAD_BASE"):
+        sh_val = sh_vals.get(key)
+        ps1_val = ps1_vals.get(key)
+        if not sh_val:
+            errors.append(f"bootstrap.sh is missing {key}")
+        if not ps1_val:
+            errors.append(f"bootstrap.ps1 is missing {key}")
+        if sh_val and ps1_val and sh_val != ps1_val:
+            errors.append(f"bootstrap.sh {key} {sh_val!r} != bootstrap.ps1 {key} {ps1_val!r}")
+
     for plat, suffix in _SH_PLATFORMS.items():
-        expected_pair = uv_sha256[plat]
-        actual_pair = (
-            sh_vals.get(f"UV_ARCHIVE_{suffix}"),
-            sh_vals.get(f"UV_SHA256_{suffix}"),
-        )
-        if actual_pair != expected_pair:
-            errors.append(f"bootstrap.sh {plat} {actual_pair!r} != core {expected_pair!r}")
+        archive = sh_vals.get(f"UV_ARCHIVE_{suffix}")
+        digest = sh_vals.get(f"UV_SHA256_{suffix}")
+        if not archive or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            errors.append(f"bootstrap.sh {plat} has missing archive or invalid SHA-256")
 
     ps1_sha = ps1_vals.get("UV_SHA256")
     ps1_sha_map: dict[str, Any] = ps1_sha if isinstance(ps1_sha, dict) else {}
     for plat in _PS1_PLATFORMS:
-        if ps1_sha_map.get(plat) != uv_sha256[plat]:
-            errors.append(
-                f"bootstrap.ps1 {plat} {ps1_sha_map.get(plat)!r} != core {uv_sha256[plat]!r}"
-            )
+        entry = ps1_sha_map.get(plat)
+        if (
+            not isinstance(entry, tuple)
+            or len(entry) != 2
+            or not entry[0]
+            or not re.fullmatch(r"[0-9a-f]{64}", entry[1])
+        ):
+            errors.append(f"bootstrap.ps1 {plat} has missing archive or invalid SHA-256")
 
     return errors
 

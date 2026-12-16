@@ -29,10 +29,11 @@ sdist are the same code published from this repository, and releases from
 [release verification](https://github.com/4zhmv6zvj2-afk/python-mcp-bootstrap/blob/main/README.md#verifying-releases)).
 It makes no network calls unless you pass `--install-python`; it has no
 telemetry and no runtime dependency on the MCP SDK. After you pass
-`--install-python`, provisioning can download a SHA-256-verified `uv` release
-archive (unless automatic `uv` download is disabled) and then runs `uv` to
-download the pinned interpreter and install the app's dependencies from the
-package index you configured.
+`--install-python`, Stage 1 starter scripts can download a SHA-256-verified
+`uv` release archive (unless automatic `uv` download is disabled) and then run
+`uv` to download the pinned interpreter, while Stage 2 (`core.py`) provisions
+the `.venv` and installs the app's dependencies from the package index you
+configured.
 
 ## Do I need this?
 
@@ -63,15 +64,16 @@ python first_run.py --python /path/to/python
 - It will not download Python without `--install-python`.
 - It will not change your system Python or system packages.
 - It will not delete an existing `.venv`; a wrong one is moved aside.
-- It will not run `curl | sh` or `irm | iex`. After `--install-python`, if `uv` is
-  missing (or older than `UV_MIN_FOR_PIN`), it can download the pinned `uv`
-  release archive over HTTPS, verify its SHA-256 against an embedded checksum
-  table, and extract `uv` into project-local `.uv-bin/`. When automatic `uv`
-  download is disabled (`download_uv=False` or `MCP_BOOTSTRAP_NO_UV_DOWNLOAD=1`),
-  it prints a tip with the official uv installation page and stops. That tip is
-  never executed.
+- It will not run `curl | sh` or `irm | iex`. After `--install-python`, Stage 1
+  starter scripts can download the pinned `uv` release archive over HTTPS,
+  verify its SHA-256 against an embedded checksum table, and extract `uv` into
+  project-local `.uv-bin/`. When `uv` is missing and automatic download is
+  disabled (`MCP_BOOTSTRAP_NO_UV_DOWNLOAD=1`) or Stage 2 (`core.py`) runs
+  without `uv`, it prints a tip with the official uv installation page and
+  stops. That tip is never executed.
 - It will not run commands through a shell.
-- It masks credential-shaped values in its reports and captured output.
+- It masks URL userinfo, `Authorization`/`Proxy-Authorization`/`Cookie`/`Set-Cookie`
+  headers, and `Bearer` tokens in its reports and captured output.
 
 ## For developers
 
@@ -89,14 +91,14 @@ Install from PyPI:
 python -m pip install python-mcp-bootstrap
 ```
 
-PyPI installs require Python 3.12+. Vendoring `core.py` remains the recommended
-pattern for pre-install wrappers (see
+PyPI installs require Python 3.12+. Vendoring `core.py` (alongside the
+zero-Python starter scripts `bootstrap.sh` and `bootstrap.ps1`) remains the
+recommended pattern for pre-install wrappers (see
 [Vendoring](https://github.com/4zhmv6zvj2-afk/python-mcp-bootstrap/blob/main/README.md#vendoring)):
 it is auth-free, needs no pip or PyPI at first run, and keeps the wrapper
-importable before the app's dependencies exist. The core is kept to Python 3.9+
-syntax and standard library only so a vendored wrapper can run under older
-system interpreters, report `python_too_old`, and provision the pinned Python
-(`3.15` by default) when `--install-python` is passed.
+importable before the app's dependencies exist. `core.py` uses Python 3.12+
+syntax and standard library only, while the Stage 1 starters provision `uv`
+and the pinned Python (`3.15` by default) when `--install-python` is passed.
 
 GitHub releases from `v0.1.2` onward attach the wheel, the sdist,
 `SHA256SUMS`, Sigstore signature bundles (`.sigstore.json`), and a signed
@@ -158,15 +160,9 @@ raise SystemExit(bootstrap(sys.argv[1:], root, spec))
 ```
 
 `package_main` is the function `bootstrap()` calls when the current Python is
-already suitable. Pass it: an entry point that calls `bootstrap()`
-unconditionally needs somewhere to continue.
-
-The first pass may hand off once, and it records the chosen interpreter in
-`spec.env_var`. A later pass that reaches `bootstrap()` with that variable
-already set and no continuation gets a `missing_continuation` report (exit
-`7`) instead of another exec, so the re-exec loop is gone. A wrapper that
-branches on `spec.env_var` and skips `bootstrap()` after the handoff keeps
-working, which is what the variable is for.
+already suitable. Pass it (or `main_fn`) when continuing in-process: if
+neither is configured on that path, `bootstrap()` raises `ValueError` instead
+of re-executing itself.
 
 `bootstrap()` checks `--python`, the current interpreter, and an existing
 `.venv`, in that order. It only offers to install the pinned Python after
@@ -176,11 +172,12 @@ count. If the app or MCP module is missing, the repair card asks for
 `--install-python` before running the installer.
 
 `install_args` are consumer-controlled. Path-like entries are rejected when
-the spec is built if they are absolute, Windows-rooted, or contain `..`,
-including attached short-option values (`-t/tmp/x`). Venv-redirecting flags
-(`--target`, `--prefix`, `--root`, `--python` and their short forms) are
-rejected. Non-path flags such as `--index-url` pass through; credentials in
-reports are masked.
+the spec is built if they are absolute, Windows-rooted, `file:` / `+file:` URLs,
+or contain `..`, including `--flag=VALUE` values and attached short-option
+values (`-t/tmp/x`, `-ffile:///...`). Venv-redirecting flags (`--target`,
+`--prefix`, `--root`, `--python`, `--system`, `--break-system-packages`, `-t`,
+`-p`) are rejected. Non-path flags such as `--index-url=https://...` pass
+through; URL userinfo and auth headers in reports are masked.
 
 `build_requirements` and `requirements` are optional tuples of project-relative,
 hash-pinned requirement files. Provisioning creates an unseeded `.venv`
@@ -192,11 +189,11 @@ without duplicating flags already in `install_args`). Failures return
 `build_requirements_failed` or `runtime_requirements_failed` before the project
 install starts.
 
-The core is one stdlib-only file, `core.py`. It stays importable and runnable on
-Python 3.9+ so a pre-install wrapper can detect older system interpreters and
-provision the pinned Python (`3.15` by default) before the app's dependencies
-are installed; 3.12 is the supported application floor, and CI runs the suite on
-the 3.12–3.15 lines plus a Python 3.9 smoke check.
+The core is one stdlib-only file, `core.py` (Python 3.12+ matching
+`pyproject.toml`, never importing the MCP SDK). Stage 1 starter scripts
+(`bootstrap.sh` / `bootstrap.ps1`) handle zero-Python detection and pinned
+`uv` + Python (`3.15` by default) acquisition, and CI runs the suite across the
+3.12–3.15 lines.
 
 ### Vendoring
 
