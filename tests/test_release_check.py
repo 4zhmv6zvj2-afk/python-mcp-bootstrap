@@ -17,6 +17,7 @@ from scripts.release_check import (
     VersionPolicy,
     artifact_names,
     check,
+    check_uv_manifest_sync,
     package_version,
     required_asset_names,
     run_check,
@@ -84,9 +85,61 @@ def _release_tree(root: Path, *, version: str = "0.1.0") -> None:
     package = root / "src" / "python_mcp_bootstrap"
     package.mkdir(parents=True, exist_ok=True)
     (package / "__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    shas = {
+        "darwin-arm64": ("uv-aarch64-apple-darwin.tar.gz", "1" * 64),
+        "darwin-x86_64": ("uv-x86_64-apple-darwin.tar.gz", "2" * 64),
+        "linux-x86_64": ("uv-x86_64-unknown-linux-gnu.tar.gz", "3" * 64),
+        "linux-aarch64": ("uv-aarch64-unknown-linux-gnu.tar.gz", "4" * 64),
+        "windows-x86_64": ("uv-x86_64-pc-windows-msvc.zip", "5" * 64),
+        "windows-arm64": ("uv-aarch64-pc-windows-msvc.zip", "6" * 64),
+    }
     (package / "core.py").write_text(
-        'PIN = "3.15"\nREQUIRED: tuple[int, int, int] = (3, 12, 0)\n',
+        'PIN = "3.15"\n'
+        "REQUIRED: tuple[int, int, int] = (3, 12, 0)\n"
+        'UV_VERSION = "0.13.7"\n'
+        "UV_MIN_FOR_PIN: tuple[int, int, int] = (0, 13, 0)\n"
+        'UV_DOWNLOAD_BASE = "https://github.com/astral-sh/uv/releases/download"\n'
+        f"UV_SHA256: dict[str, tuple[str, str]] = {shas!r}\n"
+        '_SH_NEXT_COMMAND = "./bootstrap.sh --install-python"\n'
+        "_PS1_NEXT_COMMAND = (\n"
+        '    "powershell -NoProfile -ExecutionPolicy Bypass -File .\\\\bootstrap.ps1 --install-python"\n'
+        ")\n",
         encoding="utf-8",
+    )
+    (package / "bootstrap.sh").write_text(
+        "#!/bin/sh\n"
+        'PIN="${MCP_BOOTSTRAP_PIN:-${PIN:-3.15}}"\n'
+        'REQUIRED="${MCP_BOOTSTRAP_REQUIRED:-${REQUIRED:-3.12}}"\n'
+        'UV_VERSION="0.13.7"\n'
+        'UV_MIN_FOR_PIN="0.13.0"\n'
+        'UV_DOWNLOAD_BASE="https://github.com/astral-sh/uv/releases/download"\n'
+        f'UV_ARCHIVE_DARWIN_ARM64="{shas["darwin-arm64"][0]}"\n'
+        f'UV_SHA256_DARWIN_ARM64="{shas["darwin-arm64"][1]}"\n'
+        f'UV_ARCHIVE_DARWIN_X86_64="{shas["darwin-x86_64"][0]}"\n'
+        f'UV_SHA256_DARWIN_X86_64="{shas["darwin-x86_64"][1]}"\n'
+        f'UV_ARCHIVE_LINUX_X86_64="{shas["linux-x86_64"][0]}"\n'
+        f'UV_SHA256_LINUX_X86_64="{shas["linux-x86_64"][1]}"\n'
+        f'UV_ARCHIVE_LINUX_AARCH64="{shas["linux-aarch64"][0]}"\n'
+        f'UV_SHA256_LINUX_AARCH64="{shas["linux-aarch64"][1]}"\n'
+        'printf \'{"next": "./bootstrap.sh --install-python"}\\n\'\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (package / "bootstrap.ps1").write_text(
+        '$PIN = Get-BootstrapDefault "MCP_BOOTSTRAP_PIN" "PIN" "3.15"\n'
+        '$REQUIRED = Get-BootstrapDefault "MCP_BOOTSTRAP_REQUIRED" "REQUIRED" "3.12"\n'
+        '$UV_VERSION = "0.13.7"\n'
+        '$UV_MIN_FOR_PIN = "0.13.0"\n'
+        '$UV_DOWNLOAD_BASE = "https://github.com/astral-sh/uv/releases/download"\n'
+        "$UV_SHA256 = @{\n"
+        f'    "windows-x86_64" = @("{shas["windows-x86_64"][0]}", "{shas["windows-x86_64"][1]}")\n'
+        f'    "windows-arm64"  = @("{shas["windows-arm64"][0]}", "{shas["windows-arm64"][1]}")\n'
+        "}\n"
+        "$payload = @{\n"
+        '    next = "powershell -NoProfile -ExecutionPolicy Bypass -File .\\bootstrap.ps1 --install-python"\n'
+        "}\n",
+        encoding="utf-8",
+        newline="\n",
     )
     (root / "pyproject.toml").write_text(
         "[project]\n"
@@ -716,3 +769,111 @@ def test_gh_adapter_list_and_fetch_paths(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert listing.names == frozenset({"SHA256SUMS"})
     assert store.fetch_asset(tmp_path, "v0.1.0", "SHA256SUMS") == b"digest  file\n"
     assert store.fetch_asset(tmp_path, "v0.1.0", "SHA256SUMS") is None
+
+
+@pytest.mark.parametrize(
+    ("starter_name", "old_text", "new_text", "expected_fragment"),
+    [
+        ("bootstrap.sh", "PIN:-3.15", "PIN:-3.14", "bootstrap.sh PIN"),
+        ("bootstrap.ps1", '"PIN" "3.15"', '"PIN" "3.14"', "bootstrap.ps1 PIN"),
+        ("bootstrap.sh", "REQUIRED:-3.12", "REQUIRED:-3.11", "bootstrap.sh REQUIRED"),
+        ("bootstrap.sh", 'UV_VERSION="0.13.7"', 'UV_VERSION="0.99.0"', "bootstrap.sh UV_VERSION"),
+        (
+            "bootstrap.ps1",
+            '$UV_MIN_FOR_PIN = "0.13.0"',
+            '$UV_MIN_FOR_PIN = "0.12.0"',
+            "bootstrap.ps1 UV_MIN_FOR_PIN",
+        ),
+        (
+            "bootstrap.sh",
+            'UV_DOWNLOAD_BASE="https://github.com/astral-sh/uv/releases/download"',
+            'UV_DOWNLOAD_BASE="https://example.invalid/uv"',
+            "bootstrap.sh UV_DOWNLOAD_BASE",
+        ),
+        ("bootstrap.sh", "1" * 64, "a" * 64, "bootstrap.sh darwin-arm64"),
+        ("bootstrap.ps1", "5" * 64, "f" * 64, "bootstrap.ps1 windows-x86_64"),
+        (
+            "bootstrap.sh",
+            "./bootstrap.sh --install-python",
+            "./bootstrap.sh --wrong-flag",
+            "bootstrap.sh next",
+        ),
+        (
+            "bootstrap.ps1",
+            "powershell -NoProfile -ExecutionPolicy Bypass -File .\\bootstrap.ps1 --install-python",
+            ".\\bootstrap.ps1 --install-python",
+            "bootstrap.ps1 next",
+        ),
+    ],
+)
+def test_run_check_enforces_starter_script_sync(
+    tmp_path: Path,
+    starter_name: str,
+    old_text: str,
+    new_text: str,
+    expected_fragment: str,
+) -> None:
+    _release_tree(tmp_path)
+    starter_path = tmp_path / "src" / "python_mcp_bootstrap" / starter_name
+    original = starter_path.read_text(encoding="utf-8")
+    assert old_text in original
+    starter_path.write_text(original.replace(old_text, new_text, 1), encoding="utf-8", newline="\n")
+
+    result = run_check(tmp_path, allow_dirty=True)
+    assert not result.ok
+    assert any(expected_fragment in failure for failure in result.failures)
+
+
+def test_starter_sync_reports_missing_scripts_and_malformed_core(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+    pkg = tmp_path / "src" / "python_mcp_bootstrap"
+    (pkg / "bootstrap.ps1").unlink()
+    missing_ps1 = run_check(tmp_path, allow_dirty=True)
+    assert not missing_ps1.ok
+    assert any("missing starter script" in failure for failure in missing_ps1.failures)
+
+    # Direct check_uv_manifest_sync handles unreadable/missing core.py and malformed constants.
+    (pkg / "core.py").unlink()
+    assert any("cannot read constants" in err for err in check_uv_manifest_sync(tmp_path))
+
+    _release_tree(tmp_path)
+    (pkg / "core.py").write_text(
+        'PIN = "3.15"\n'
+        "REQUIRED: tuple[int, int, int] = (3, 12, 0)\n"
+        'UV_VERSION = "0.13.7"\n'
+        'UV_MIN_FOR_PIN = "not-a-tuple"\n'
+        'UV_DOWNLOAD_BASE = "https://github.com/astral-sh/uv/releases/download"\n'
+        "UV_SHA256 = {}\n"
+        '_SH_NEXT_COMMAND = "./bootstrap.sh --install-python"\n'
+        '_PS1_NEXT_COMMAND = "pwsh"\n',
+        encoding="utf-8",
+    )
+    assert any("3-int version tuples" in err for err in check_uv_manifest_sync(tmp_path))
+
+    (pkg / "core.py").write_text(
+        'PIN = "3.15"\n'
+        "REQUIRED: tuple[int, int, int] = (3, 12, 0)\n"
+        'UV_VERSION = "0.13.7"\n'
+        "UV_MIN_FOR_PIN: tuple[int, int, int] = (0, 13, 0)\n"
+        'UV_DOWNLOAD_BASE = "https://github.com/astral-sh/uv/releases/download"\n'
+        'UV_SHA256 = "not-a-dict"\n'
+        '_SH_NEXT_COMMAND = "./bootstrap.sh --install-python"\n'
+        '_PS1_NEXT_COMMAND = "pwsh"\n',
+        encoding="utf-8",
+    )
+    assert any("UV_SHA256 must be a mapping" in err for err in check_uv_manifest_sync(tmp_path))
+
+    (pkg / "core.py").write_text(
+        'PIN = "3.15"\n'
+        "REQUIRED: tuple[int, int, int] = (3, 12, 0)\n"
+        'UV_VERSION = "0.13.7"\n'
+        "UV_MIN_FOR_PIN: tuple[int, int, int] = (0, 13, 0)\n"
+        'UV_DOWNLOAD_BASE = "https://github.com/astral-sh/uv/releases/download"\n'
+        "UV_SHA256 = {}\n"
+        '_SH_NEXT_COMMAND = "./bootstrap.sh --install-python"\n'
+        '_PS1_NEXT_COMMAND = "pwsh"\n',
+        encoding="utf-8",
+    )
+    assert any(
+        "missing or invalid for darwin-arm64" in err for err in check_uv_manifest_sync(tmp_path)
+    )

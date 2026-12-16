@@ -24,6 +24,8 @@ from python_mcp_bootstrap.vendor import (  # noqa: E402
     SOURCE,
     STARTER_FILES,
     SourceSnapshot,
+    VendoredFile,
+    VendorPlan,
     sha256,
 )
 
@@ -38,12 +40,6 @@ def git_commit(root: Path = ROOT) -> str:
     """Return the current commit, or ``unknown`` outside a Git checkout."""
 
     return _pkg_vendor.git_commit(root)
-
-
-def check_uv_manifest_sync(source_root: Path = ROOT) -> list[str]:
-    """Verify pinned uv manifest and floor/pin defaults match across core, sh, and ps1."""
-
-    return _pkg_vendor.check_uv_manifest_sync(source_root)
 
 
 def vendor(
@@ -85,7 +81,8 @@ __all__ = [
     "SOURCE",
     "STARTER_FILES",
     "SourceSnapshot",
-    "check_uv_manifest_sync",
+    "VendorPlan",
+    "VendoredFile",
     "git_commit",
     "main",
     "package_version",
