@@ -202,7 +202,10 @@ the 3.12–3.15 lines plus a Python 3.9 smoke check.
 
 Consumers copy `core.py` (and optionally the zero-Python starter scripts
 `bootstrap.sh` and `bootstrap.ps1`) plus a `VENDOR.json` manifest instead of
-taking a runtime dependency:
+taking a runtime dependency. The starter scripts probe only the project-local
+`.venv` (or an explicit `--python` path) without scanning system Python, and
+with `--install-python` consent provision SHA-256-verified project-local `uv`
+and Python `3.15` before handing off to `first_run.py`:
 
 ```bash
 python scripts/vendor.py \
