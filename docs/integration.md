@@ -53,8 +53,8 @@ their SHA-256 digests:
 ```json
 {
   "name": "python-mcp-bootstrap",
-  "version": "0.4.0",
-  "tag": "v0.4.0",
+  "version": "0.4.1",
+  "tag": "v0.4.1",
   "commit": "<full commit>",
   "source": "https://github.com/4zhmv6zvj2-afk/python-mcp-bootstrap",
   "file": "python_mcp_bootstrap.py",
