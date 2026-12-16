@@ -60,6 +60,7 @@ include = [
   "/docs",
   "/scripts",
   "/examples",
+  "/hatch_build.py",
   "/README.md",
   "/CHANGELOG.md",
   "/CONTRIBUTING.md",
@@ -70,6 +71,8 @@ include = [
   "/requirements-ci.txt",
   "/requirements-build.txt",
 ]
+
+[tool.hatch.build.hooks.custom]
 
 [tool.pytest.ini_options]
 minversion = "8.0"

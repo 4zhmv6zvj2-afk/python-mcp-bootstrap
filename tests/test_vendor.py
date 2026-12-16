@@ -285,3 +285,250 @@ def test_vendor_starters_dir_validation(tmp_path: Path) -> None:
     source = _synthetic_source(tmp_path / "no-starters")
     with pytest.raises(FileNotFoundError, match=r"bootstrap\.sh"):
         vendor(tmp_path / "consumer", _dest(), source_root=source, with_starters=True)
+
+
+def test_vendor_rejects_symlink_escape(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = tmp_path / "consumer"
+    target.mkdir()
+    escape = target / "escape"
+    try:
+        escape.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+
+    with pytest.raises(ValueError, match="inside target"):
+        vendor(target, "escape/python_mcp_bootstrap.py")
+    with pytest.raises(ValueError, match="inside target"):
+        vendor(target, _dest(), starters_dir="escape")
+
+
+def test_package_vendor_module_cli_and_check(tmp_path: Path) -> None:
+    import os
+    import sys
+
+    src_root = Path(__file__).resolve().parents[1] / "src"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(src_root)
+    target = tmp_path / "consumer"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "python_mcp_bootstrap.vendor",
+            "--target",
+            str(target),
+            "--dest",
+            _dest(),
+            "--with-starters",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (target / _dest()).is_file()
+    assert (target / "src/example/_vendor/bootstrap.sh").is_file()
+    assert (target / "src/example/_vendor/bootstrap.ps1").is_file()
+
+    check_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "python_mcp_bootstrap.vendor",
+            "--target",
+            str(target),
+            "--dest",
+            _dest(),
+            "--with-starters",
+            "--check",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert check_proc.returncode == 0, check_proc.stderr
+
+
+def test_package_vendor_reads_build_meta_outside_src_and_ignores_consumer_git(
+    tmp_path: Path,
+) -> None:
+    import os
+    import shutil
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    src_pkg = repo_root / "src" / "python_mcp_bootstrap"
+
+    # Simulate an installed wheel located inside a consumer's own git repo.
+    consumer_repo = tmp_path / "consumer-repo"
+    consumer_repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(consumer_repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(consumer_repo), "config", "user.email", "t@example.com"], check=True
+    )
+    subprocess.run(["git", "-C", str(consumer_repo), "config", "user.name", "T"], check=True)
+    (consumer_repo / "README.md").write_text("consumer\n", encoding="utf-8", newline="\n")
+    subprocess.run(["git", "-C", str(consumer_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(consumer_repo), "-c", "commit.gpgsign=false", "commit", "-qm", "init"],
+        check=True,
+    )
+
+    site_pkg = consumer_repo / ".venv" / "lib" / "site-packages" / "python_mcp_bootstrap"
+    site_pkg.mkdir(parents=True)
+    for name in ("__init__.py", "core.py", "vendor.py", "bootstrap.sh", "bootstrap.ps1"):
+        shutil.copyfile(src_pkg / name, site_pkg / name)
+
+    stamped = "a" * 40
+    (site_pkg / "_build_meta.json").write_text(
+        json.dumps({"commit": stamped}) + "\n", encoding="utf-8", newline="\n"
+    )
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(site_pkg.parent)
+
+    target = tmp_path / "out"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "python_mcp_bootstrap.vendor",
+            "--target",
+            str(target),
+            "--dest",
+            _dest(),
+            "--with-starters",
+        ],
+        cwd=consumer_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    manifest = json.loads((target / _dest()).with_name(MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest["commit"] == stamped
+
+    # Invalid or missing _build_meta.json falls back to "unknown" rather than consumer git.
+    (site_pkg / "_build_meta.json").write_text(
+        json.dumps({"commit": "not-a-sha"}) + "\n", encoding="utf-8", newline="\n"
+    )
+    target2 = tmp_path / "out-invalid"
+    proc2 = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "python_mcp_bootstrap.vendor",
+            "--target",
+            str(target2),
+            "--dest",
+            _dest(),
+        ],
+        cwd=consumer_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    manifest2 = json.loads((target2 / _dest()).with_name(MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest2["commit"] == "unknown"
+
+
+def test_source_root_falls_back_to_build_meta_when_outside_git(tmp_path: Path) -> None:
+    source = _synthetic_source(tmp_path / "sdist-like", version="2.1.0", body="X = 1\n")
+    stamped = "b" * 40
+    (source / "src" / "python_mcp_bootstrap" / "_build_meta.json").write_text(
+        json.dumps({"commit": stamped}) + "\n", encoding="utf-8", newline="\n"
+    )
+    result = vendor(tmp_path / "consumer", _dest(), source_root=source)
+    assert result["data"]["commit"] == stamped
+
+
+def test_hatch_build_hook_stamps_sdist_and_wheel_and_preserves_existing(tmp_path: Path) -> None:
+    pytest.importorskip("hatchling")
+    from hatch_build import CustomBuildHook
+
+    # Prepare a git repo with minimal src/python_mcp_bootstrap
+    repo = _synthetic_source(tmp_path / "repo")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit", "-qm", "init"],
+        check=True,
+    )
+    expected_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    # Editable build is a no-op.
+    editable_hook = CustomBuildHook(str(repo), {}, None, None, str(repo), "editable")
+    editable_data: dict[str, object] = {}
+    editable_hook.initialize("0.4.0", editable_data)
+    assert editable_data == {}
+    editable_hook.finalize("0.4.0", editable_data, "")
+
+    # sdist build maps to src/python_mcp_bootstrap/_build_meta.json without touching src/.
+    sdist_hook = CustomBuildHook(str(repo), {}, None, None, str(repo), "sdist")
+    sdist_data: dict[str, object] = {}
+    sdist_hook.initialize("0.4.0", sdist_data)
+    force_include = sdist_data["force_include"]
+    assert isinstance(force_include, dict)
+    assert len(force_include) == 1
+    src_meta_str, target_rel = next(iter(force_include.items()))
+    assert target_rel == "src/python_mcp_bootstrap/_build_meta.json"
+    src_meta = Path(src_meta_str)
+    assert src_meta.is_file()
+    assert json.loads(src_meta.read_text(encoding="utf-8")) == {"commit": expected_sha}
+    assert not (repo / "src" / "python_mcp_bootstrap" / "_build_meta.json").exists()
+    sdist_hook.finalize("0.4.0", sdist_data, "")
+    assert not src_meta.exists()
+
+    # wheel build maps to python_mcp_bootstrap/_build_meta.json.
+    wheel_hook = CustomBuildHook(str(repo), {}, None, None, str(repo), "wheel")
+    wheel_data: dict[str, object] = {}
+    wheel_hook.initialize("0.4.0", wheel_data)
+    w_force = wheel_data["force_include"]
+    assert isinstance(w_force, dict)
+    w_src_str, w_rel = next(iter(w_force.items()))
+    assert w_rel == "python_mcp_bootstrap/_build_meta.json"
+    assert json.loads(Path(w_src_str).read_text(encoding="utf-8")) == {"commit": expected_sha}
+    wheel_hook.finalize("0.4.0", wheel_data, "")
+    assert not Path(w_src_str).exists()
+
+    # Pre-existing _build_meta.json (extracted sdist) is preserved without overwriting.
+    existing = repo / "src" / "python_mcp_bootstrap" / "_build_meta.json"
+    existing.write_text(
+        '{"commit": "0123456789abcdef0123456789abcdef01234567"}\n', encoding="utf-8", newline="\n"
+    )
+    sdist_wheel_hook = CustomBuildHook(str(repo), {}, None, None, str(repo), "wheel")
+    sdist_wheel_data: dict[str, object] = {}
+    sdist_wheel_hook.initialize("0.4.0", sdist_wheel_data)
+    assert sdist_wheel_data == {}
+    sdist_wheel_hook.finalize("0.4.0", sdist_wheel_data, "")
+    assert "0123456789abcdef0123456789abcdef01234567" in existing.read_text(encoding="utf-8")
+
+    # Non-git directory without _build_meta.json is a no-op.
+    non_git = _synthetic_source(tmp_path / "non-git")
+    non_git_hook = CustomBuildHook(str(non_git), {}, None, None, str(non_git), "wheel")
+    non_git_data: dict[str, object] = {}
+    non_git_hook.initialize("0.4.0", non_git_data)
+    assert non_git_data == {}
+    non_git_hook.finalize("0.4.0", non_git_data, "")
+
+    # Exception during initialize cleans up temporary directory.
+    broken_hook = CustomBuildHook(str(repo), {}, None, None, str(repo), "wheel")
+    existing.unlink()
+    with pytest.raises(TypeError):
+        broken_hook.initialize("0.4.0", {"force_include": "not-a-dict"})
+    assert broken_hook._temp_dir is None

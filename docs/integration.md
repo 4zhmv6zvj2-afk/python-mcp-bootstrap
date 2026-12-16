@@ -24,7 +24,20 @@ consumer/
 
 Use `--with-starters` to place `bootstrap.sh` and `bootstrap.ps1` alongside
 `python_mcp_bootstrap.py`, or `--starters-dir .` to place them at the consumer
-repository root:
+repository root.
+
+From the published wheel (without a Git checkout):
+
+```bash
+uvx --from python-mcp-bootstrap python -m python_mcp_bootstrap.vendor \
+  --target /path/to/consumer \
+  --dest src/<package>/_vendor/python_mcp_bootstrap.py \
+  --starters-dir .
+```
+
+Or `python -m python_mcp_bootstrap.vendor ...` in an environment where
+`python-mcp-bootstrap` is installed, or `python scripts/vendor.py ...` from a
+repository checkout:
 
 ```bash
 python scripts/vendor.py \
@@ -93,6 +106,10 @@ that arrives with the variable set and no continuation gets a
 that branches on `spec.env_var` and skips `bootstrap()` after the handoff still
 works.
 
+Tip: when `first_run.py` runs on every launch, point `verify_import` at a
+lightweight leaf module (such as `example_mcp._version`) rather than a heavy
+server entrypoint so isolated import checks stay fast.
+
 The example uses a top-level `_vendor/`; if your layout is
 `src/<package>/_vendor/`, adjust the import. If the pre-install path exposes
 the file as `python_mcp_bootstrap`, that import also works. Keep `VENDOR.json`
@@ -157,6 +174,6 @@ supports `--install-python` to provision the pinned Python (`3.15` by default).
 ## Updating
 
 1. Tag and release this repository.
-2. Run the consumer's vendor script from a checkout of the new tag.
+2. Run `uvx --from python-mcp-bootstrap==<version> python -m python_mcp_bootstrap.vendor ...` (or the consumer's vendor script from a checkout of the new tag).
 3. Commit the copied core and the new `VENDOR.json`; do not add a local patch.
 4. Run the consumer's full test suite on the 3.12–3.15 lines.
