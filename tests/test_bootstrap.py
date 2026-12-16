@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
+import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -60,6 +65,7 @@ class UvVersionRunner(RunRecorder):
     def __call__(
         self, command: list[str], cwd: Path, env: dict[str, str], timeout: int
     ) -> dict[str, Any]:
+        self.calls.append((list(command), cwd, dict(env), timeout))
         if command[1:] == ["--version"]:
             return {"returncode": 0, "stdout": f"uv {self.version}\n", "stderr": ""}
         return {"returncode": 1, "stdout": "", "stderr": "No download found"}
@@ -80,6 +86,84 @@ class ScriptedRunner(RunRecorder):
         return result
 
 
+class FakeHost:
+    """In-memory ``core._Host`` adapter for hermetic bootstrap/provision tests."""
+
+    def __init__(
+        self,
+        *,
+        env: dict[str, str] | None = None,
+        executable: str = sys.executable,
+        current: core.Version = (3, 11, 13),
+        is_windows: bool | None = None,
+        venv_python_override: Path | None = None,
+        uv: str | None = "/fake/uv",
+        find_uv_fn: Callable[[], str | None] | None = None,
+        platform_key: str | None = None,
+        download_fn: Callable[[str, int], bytes] | None = None,
+        run: core.Runner | None = None,
+        probe: core.Probe | None = None,
+        exec_fn: core.Exec | None = None,
+        rename_fn: Callable[[Path, Path], None] | None = None,
+    ) -> None:
+        self.env: dict[str, str] = dict(env) if env is not None else {}
+        self.executable = executable
+        self.current_version = current
+        self.is_windows = (os.name == "nt") if is_windows is None else is_windows
+        self._venv_python_override = venv_python_override
+        self._uv = uv
+        self._find_uv_fn = find_uv_fn
+        self._platform_key = platform_key
+        self._download_fn = download_fn
+        self.runner: core.Runner = run if run is not None else RunRecorder()
+        self._probe: core.Probe = probe if probe is not None else (lambda _exe: (3, 15, 2))
+        self.execs = ExecRecorder()
+        self._exec_fn = exec_fn
+        self._rename_fn = rename_fn
+        self.reports: list[dict[str, Any]] = []
+
+    def venv_python(self, root: Path, venv_dir: str) -> Path:
+        if self._venv_python_override is not None:
+            return self._venv_python_override
+        return core._venv_python_for_platform(root, venv_dir, is_windows=self.is_windows)
+
+    def find_uv(self, root: Path | None = None, uv_bin_dir: str = core.UV_BIN_DIR) -> str | None:
+        del root, uv_bin_dir
+        if self._find_uv_fn is not None:
+            return self._find_uv_fn()
+        return self._uv
+
+    def platform_key(self) -> str | None:
+        return self._platform_key
+
+    def download(self, url: str, timeout: int) -> bytes:
+        if self._download_fn is not None:
+            return self._download_fn(url, timeout)
+        raise AssertionError(f"unexpected download in FakeHost: {url}")
+
+    def run(
+        self, command: list[str], cwd: Path, env: dict[str, str], timeout: int
+    ) -> dict[str, Any]:
+        return self.runner(command, cwd, env, timeout)
+
+    def probe(self, exe: str) -> core.Version | None:
+        return self._probe(exe)
+
+    def exec(self, path: str, argv: list[str], env: dict[str, str]) -> int | None:
+        if self._exec_fn is not None:
+            return self._exec_fn(path, argv, env)
+        return self.execs(path, argv, env)
+
+    def rename(self, src: Path, dst: Path) -> None:
+        if self._rename_fn is not None:
+            self._rename_fn(src, dst)
+            return
+        src.rename(dst)
+
+    def emit_report(self, payload: dict[str, Any]) -> None:
+        self.reports.append(payload)
+
+
 def _spec(**overrides: Any) -> BootstrapSpec:
     values: dict[str, Any] = {
         "app": "example-mcp",
@@ -92,10 +176,14 @@ def _spec(**overrides: Any) -> BootstrapSpec:
     return BootstrapSpec(**values)
 
 
-def _fake_venv(root: Path, spec: BootstrapSpec) -> Path:
-    python = venv_python(root, spec.venv_dir)
+def _fake_venv(root: Path, spec: BootstrapSpec, *, host: FakeHost | None = None) -> Path:
+    python = (
+        host.venv_python(root, spec.venv_dir)
+        if host is not None
+        else venv_python(root, spec.venv_dir)
+    )
     python.parent.mkdir(parents=True)
-    python.write_text("#!/bin/sh\n", encoding="utf-8")
+    python.write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
     return python
 
 
@@ -208,6 +296,51 @@ def test_recent_uv_failure_has_no_upgrade_tip(
     assert "tip" not in report
 
 
+@pytest.mark.parametrize("pin", ["3.12", "3.14"])
+def test_older_pin_skips_uv_probe_and_upgrade_tip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], pin: str
+) -> None:
+    runner = UvVersionRunner("0.11.27")
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        _spec(pin=pin),
+        run=runner,
+        current=(3, 11, 13),
+        probe=lambda _exe: None,
+        uv="/fake/uv",
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert code == 5
+    assert report["reason"] == "provision_failed"
+    assert "tip" not in report
+    assert not any(call[0][1:] == ["--version"] for call in runner.calls)
+
+
+@pytest.mark.parametrize("pin", ["3.15", "3.15.2"])
+def test_pin_at_or_above_default_emits_upgrade_tip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], pin: str
+) -> None:
+    runner = UvVersionRunner("0.11.27")
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        _spec(pin=pin),
+        run=runner,
+        current=(3, 11, 13),
+        probe=lambda _exe: None,
+        uv="/fake/uv",
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert code == 5
+    assert report["reason"] == "provision_failed"
+    assert "0.11.27" in report["tip"]
+    assert "uv self update" in report["tip"]
+    assert any(call[0][1:] == ["--version"] for call in runner.calls)
+
+
 def test_below_floor_without_consent_stops_before_any_subprocess(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -282,11 +415,13 @@ def test_consent_provisions_project_local_python(tmp_path: Path) -> None:
 
     assert code == 0
     joined = runs.commands
-    assert any("python install 3.15.2" in line for line in joined)
-    assert any("venv .venv --python 3.15.2 --seed" in line for line in joined)
+    assert any("python install 3.15" in line for line in joined)
+    venv_call = next(call[0] for call in runs.calls if "venv" in call[0])
+    assert venv_call == ["/fake/uv", "venv", ".venv", "--python", "3.15"]
+    assert "--seed" not in venv_call
     assert any("pip install --python" in line and "-e ." in line for line in joined)
     assert any("example_mcp" in line for line in joined)
-    assert (tmp_path / ".python-version").read_text(encoding="utf-8") == "3.15.2\n"
+    assert (tmp_path / ".python-version").read_text(encoding="utf-8") == "3.15\n"
     assert execs.calls[0][0] == str(venv_python(tmp_path, spec.venv_dir))
 
     install_call = next(call for call in runs.calls if "pip install" in " ".join(call[0]))
@@ -297,25 +432,15 @@ def test_consent_provisions_project_local_python(tmp_path: Path) -> None:
     assert install_call[2]["UV_PYTHON_PREFERENCE"] == "only-managed"
 
 
-def test_consent_without_uv_returns_the_install_command(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_consent_without_uv_returns_the_install_command(tmp_path: Path) -> None:
     spec = _spec()
-    monkeypatch.setattr(core, "find_uv", lambda: None)
-    execs = ExecRecorder()
     runs = RunRecorder()
+    host = FakeHost(uv=None, run=runs, current=(3, 9, 6), probe=lambda _exe: None)
 
-    code = bootstrap(
-        ["--install-python"],
-        tmp_path,
-        spec,
-        exec_fn=execs,
-        run=runs,
-        current=(3, 9, 6),
-        probe=lambda _exe: None,
-    )
+    code = bootstrap(["--install-python"], tmp_path, spec, _host=host)
 
-    report = json.loads(capsys.readouterr().out)
+    assert len(host.reports) == 1
+    report = host.reports[0]
     assert code == 4
     assert report["reason"] == "needs_uv"
     assert report["app"] == "example-mcp"
@@ -324,7 +449,7 @@ def test_consent_without_uv_returns_the_install_command(
     assert "curl" not in report["tip"]
     assert "|" not in report["tip"]
     assert report["installed"] is False
-    assert execs.calls == []
+    assert host.execs.calls == []
     assert runs.calls == []
 
 
@@ -384,19 +509,17 @@ def test_a_good_running_python_calls_the_continuation(tmp_path: Path) -> None:
     assert seen == [["--verbose"]]
 
 
-def test_in_process_continuation_sets_the_env_var(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_in_process_continuation_sets_the_env_var(tmp_path: Path) -> None:
+    host = FakeHost(env={"EXAMPLE_MCP_INTERPRETER": "before"}, current=(3, 14, 10))
     seen: list[str | None] = []
 
     def main(args: list[str]) -> int:
         del args
-        seen.append(os.environ.get("EXAMPLE_MCP_INTERPRETER"))
+        seen.append(host.env.get("EXAMPLE_MCP_INTERPRETER"))
         return 0
 
     spec = _spec(package_main=main)
-    monkeypatch.setenv("EXAMPLE_MCP_INTERPRETER", "before")
-    code = bootstrap([], tmp_path, spec, run=RunRecorder(), current=(3, 14, 10))
+    code = bootstrap([], tmp_path, spec, _host=host)
     assert code == 0
     assert seen == [sys.executable]
 
@@ -502,7 +625,7 @@ def test_stale_pin_is_updated(tmp_path: Path) -> None:
     )
 
     assert result["ok"] is True
-    assert (tmp_path / ".python-version").read_text(encoding="utf-8") == "3.15.2\n"
+    assert (tmp_path / ".python-version").read_text(encoding="utf-8") == "3.15\n"
 
 
 def test_paths_with_spaces_are_passed_as_arguments(tmp_path: Path) -> None:
@@ -570,26 +693,21 @@ def test_existing_good_venv_without_an_import_check_is_ready(tmp_path: Path) -> 
     assert runner.calls == []
 
 
-def test_venv_locked_is_reported_without_deleting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_venv_locked_is_reported_without_deleting(tmp_path: Path) -> None:
     spec = _spec()
     _fake_venv(tmp_path, spec)
 
-    def locked(_path: Path) -> Path:
-        raise OSError("locked")
+    def locked(_src: Path, _dst: Path) -> None:
+        raise OSError("locked with https://user:s3cret@example.com/pkg")
 
-    monkeypatch.setattr(core, "_move_aside", locked)
-    result = provision(
-        tmp_path,
-        spec,
-        uv="/fake/uv",
-        run=RunRecorder(),
-        probe=lambda _exe: (3, 9, 6),
-    )
+    host = FakeHost(probe=lambda _exe: (3, 9, 6), rename_fn=locked)
+    result = provision(tmp_path, spec, _host=host)
 
     assert result["ok"] is False
+    assert result["installed"] is False
     assert result["reason"] == "venv_locked"
+    assert "s3cret" not in result["detail"]
+    assert "***@" in result["detail"]
     assert (tmp_path / ".venv").is_dir()
 
 
@@ -706,16 +824,14 @@ def test_incomplete_python_override_is_a_usage_error(
     assert report["app"] == "example-mcp"
 
 
-def test_no_consent_never_looks_for_uv(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_no_consent_never_looks_for_uv(tmp_path: Path) -> None:
     def unexpected() -> str | None:
         raise AssertionError("find_uv must not run without consent")
 
-    monkeypatch.setattr(core, "find_uv", unexpected)
-    code = bootstrap([], tmp_path, _spec(), current=(3, 11, 13), probe=lambda _exe: None)
+    host = FakeHost(find_uv_fn=unexpected, current=(3, 11, 13), probe=lambda _exe: None)
+    code = bootstrap([], tmp_path, _spec(), _host=host)
     assert code == 3
-    assert json.loads(capsys.readouterr().out)["reason"] == "python_too_old"
+    assert host.reports[0]["reason"] == "python_too_old"
 
 
 def test_default_exec_uses_subprocess_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -795,56 +911,43 @@ def test_entrypoint_with_spaces_is_passed_as_one_argument(tmp_path: Path) -> Non
     assert execs.calls[0][1] == [str(python), str(tmp_path / "first run.py")]
 
 
-def test_good_running_python_without_continuation_hands_off_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_good_running_python_without_continuation_hands_off_once(tmp_path: Path) -> None:
     """The first pass may exec once, to record the handoff in ``env_var``."""
 
-    monkeypatch.delenv("EXAMPLE_MCP_INTERPRETER", raising=False)
-    execs = ExecRecorder()
-    code = bootstrap(
-        [],
-        tmp_path,
-        _spec(),
-        exec_fn=execs,
-        run=RunRecorder(),
-        current=(3, 14, 10),
-    )
+    host = FakeHost(current=(3, 14, 10))
+    code = bootstrap([], tmp_path, _spec(), _host=host)
 
     assert code == 0
-    assert len(execs.calls) == 1
-    assert execs.calls[0][0] == sys.executable
+    assert len(host.execs.calls) == 1
+    assert host.execs.calls[0][0] == sys.executable
 
 
-def test_handed_off_entrypoint_without_continuation_is_reported(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_handed_off_entrypoint_without_continuation_is_reported(tmp_path: Path) -> None:
     """Re-entry with no continuation is an error, never another exec."""
 
-    monkeypatch.setenv("EXAMPLE_MCP_INTERPRETER", sys.executable)
-    execs = ExecRecorder()
+    host = FakeHost(env={"EXAMPLE_MCP_INTERPRETER": sys.executable}, current=(3, 15, 2))
 
-    code = bootstrap([], tmp_path, _spec(), exec_fn=execs, run=RunRecorder(), current=(3, 15, 2))
+    code = bootstrap([], tmp_path, _spec(), _host=host)
 
-    report = json.loads(capsys.readouterr().out)
+    report = host.reports[0]
     assert code == 7
     assert report["reason"] == "missing_continuation"
     assert report["handed_off"] is True
-    assert execs.calls == []
+    assert host.execs.calls == []
 
 
-def test_a_stale_env_var_that_names_nothing_still_hands_off(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_stale_env_var_that_names_nothing_still_hands_off(tmp_path: Path) -> None:
     """A leftover value that is not an interpreter must not fail the first pass."""
 
-    monkeypatch.setenv("EXAMPLE_MCP_INTERPRETER", str(tmp_path / "gone" / "python"))
-    execs = ExecRecorder()
+    host = FakeHost(
+        env={"EXAMPLE_MCP_INTERPRETER": str(tmp_path / "gone" / "python")},
+        current=(3, 15, 2),
+    )
 
-    code = bootstrap([], tmp_path, _spec(), exec_fn=execs, run=RunRecorder(), current=(3, 15, 2))
+    code = bootstrap([], tmp_path, _spec(), _host=host)
 
     assert code == 0
-    assert len(execs.calls) == 1
+    assert len(host.execs.calls) == 1
 
 
 def _write_probe(tmp_path: Path, body: str) -> tuple[Path, Path]:
@@ -977,22 +1080,40 @@ def test_move_aside_uses_a_numbered_backup(tmp_path: Path) -> None:
     assert (tmp_path / ".venv.previous-1").is_dir()
 
 
-def test_venv_directory_locked_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_move_aside_skips_dangling_symlink(tmp_path: Path) -> None:
+    venv = tmp_path / ".venv"
+    venv.mkdir()
+    (venv / "marker").write_text("old", encoding="utf-8")
+    dangling = tmp_path / ".venv.previous"
+    target = tmp_path / "missing-target"
+    try:
+        dangling.symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks are unavailable in this environment")
+    original_link = dangling.readlink()
+
+    backup = core._move_aside(venv)
+
+    assert backup == tmp_path / ".venv.previous-1"
+    assert not venv.exists()
+    assert (backup / "marker").read_text(encoding="utf-8") == "old"
+    assert dangling.is_symlink()
+    assert not dangling.exists()
+    assert dangling.readlink() == original_link
+    assert dangling.readlink().name == target.name
+
+
+def test_venv_directory_locked_is_reported(tmp_path: Path) -> None:
     (tmp_path / ".venv").mkdir()
 
-    def locked(_path: Path) -> Path:
+    def locked(_src: Path, _dst: Path) -> None:
         raise OSError("locked")
 
-    monkeypatch.setattr(core, "_move_aside", locked)
-    result = provision(
-        tmp_path,
-        _spec(),
-        uv="/fake/uv",
-        run=RunRecorder(),
-        probe=lambda _exe: (3, 15, 2),
-    )
+    host = FakeHost(probe=lambda _exe: (3, 15, 2), rename_fn=locked)
+    result = provision(tmp_path, _spec(), _host=host)
 
     assert result["ok"] is False
+    assert result["installed"] is False
     assert result["reason"] == "venv_locked"
 
 
@@ -1034,22 +1155,21 @@ def test_existing_good_venv_with_missing_module_needs_repair_consent(
 def test_existing_good_venv_with_missing_module_repairs_with_consent(tmp_path: Path) -> None:
     spec = _spec()
     _fake_venv(tmp_path, spec)
-    execs = ExecRecorder()
-    runner = ScriptedRunner([1, 1, 0, 0])
+    probed: list[str] = []
 
-    code = bootstrap(
-        ["--install-python"],
-        tmp_path,
-        spec,
-        exec_fn=execs,
-        run=runner,
-        uv="/fake/uv",
-        current=(3, 11, 13),
-        probe=lambda _exe: (3, 15, 2),
-    )
+    def record_probe(exe: str) -> core.Version:
+        probed.append(exe)
+        return (3, 15, 2)
+
+    runner = ScriptedRunner([1, 0, 0])
+    host = FakeHost(run=runner, current=(3, 11, 13), probe=record_probe)
+
+    code = bootstrap(["--install-python"], tmp_path, spec, _host=host)
 
     assert code == 0
     commands = runner.commands
+    assert len(commands) == 3  # single pre-repair verify, pip install, post-repair verify
+    assert len(probed) == 2  # single pre-repair probe + post-install probe
     assert any("pip install --python" in command and "-e ." in command for command in commands)
     assert any("example_mcp" in command for command in commands)
     assert not any("python install" in command for command in commands)
@@ -1059,11 +1179,7 @@ def test_existing_good_venv_with_missing_module_repairs_with_consent(tmp_path: P
     assert (tmp_path / ".python-version").exists() is False
 
 
-def test_flat_layout_verify_import_fails_without_install(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_flat_layout_verify_import_fails_without_install(tmp_path: Path) -> None:
     """A flat package at the project root must not satisfy the check.
 
     The project's flat layout puts ``example_mcp`` on ``sys.path`` through the
@@ -1077,13 +1193,6 @@ def test_flat_layout_verify_import_fails_without_install(
     (flat / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
 
     spec = _spec()
-    execs = ExecRecorder()
-    monkeypatch.setattr(
-        core,
-        "venv_python",
-        lambda _root, _venv_dir=core.VENV_DIR: Path(sys.executable),
-    )
-
     # Premise: the module imports through the cwd when the path is not isolated.
     clean_env = {
         key: value
@@ -1093,21 +1202,20 @@ def test_flat_layout_verify_import_fails_without_install(
     plain = core.run_command([sys.executable, "-c", "import example_mcp"], tmp_path, clean_env, 60)
     assert plain["returncode"] == 0
 
-    code = bootstrap(
-        [],
-        tmp_path,
-        spec,
-        exec_fn=execs,
+    host = FakeHost(
+        env=clean_env,
+        venv_python_override=Path(sys.executable),
+        run=core.run_command,
         current=(3, 11, 13),
         probe=lambda _exe: (3, 15, 2),
     )
+    code = bootstrap([], tmp_path, spec, _host=host)
 
-    out = capsys.readouterr().out
     assert code == 6
-    report = json.loads(out)
+    report = host.reports[0]
     assert report["reason"] == "needs_install"
     assert report["installed"] is False
-    assert execs.calls == []
+    assert host.execs.calls == []
 
 
 def test_reuse_path_does_not_write_pin_ahead_of_installed_interpreter(tmp_path: Path) -> None:
@@ -1186,6 +1294,7 @@ def test_floor_is_312_and_accepts_a_312_interpreter(tmp_path: Path) -> None:
 
 
 def test_requirements_are_installed_before_the_project_with_no_deps(tmp_path: Path) -> None:
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
     spec = _spec(requirements=("requirements-runtime.txt",))
     runner = RunRecorder()
 
@@ -1213,6 +1322,7 @@ def test_requirements_are_installed_before_the_project_with_no_deps(tmp_path: Pa
 def test_runtime_requirements_failure_stops_before_the_project_install(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
     spec = _spec(requirements=("requirements-runtime.txt",))
     runner = RunRecorder(failures={"--require-hashes"})
 
@@ -1254,6 +1364,7 @@ def test_empty_requirements_keep_the_single_phase_install(tmp_path: Path) -> Non
 
 
 def test_requirements_run_on_the_repair_path(tmp_path: Path) -> None:
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
     spec = _spec(requirements=("requirements-runtime.txt",))
     _fake_venv(tmp_path, spec)
     runner = ScriptedRunner([1, 0, 0, 0])
@@ -1273,3 +1384,602 @@ def test_requirements_run_on_the_repair_path(tmp_path: Path) -> None:
     assert commands.index(requirements_command) < commands.index(project_command)
     assert not any("python install" in command for command in commands)
     assert not (tmp_path / ".python-version").exists()
+
+
+def test_build_requirements_installed_before_runtime_and_project_with_no_build_isolation(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
+    spec = _spec(
+        build_requirements=("requirements-build.txt",),
+        requirements=("requirements-runtime.txt",),
+    )
+    runner = RunRecorder()
+
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        spec,
+        exec_fn=ExecRecorder(),
+        run=runner,
+        uv="/fake/uv",
+        current=(3, 11, 13),
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert code == 0
+    commands = runner.commands
+    venv_call = next(call[0] for call in runner.calls if "venv" in call[0])
+    assert "--seed" not in venv_call
+    build_command = next(command for command in commands if "requirements-build.txt" in command)
+    runtime_command = next(command for command in commands if "requirements-runtime.txt" in command)
+    project_command = next(command for command in commands if "-e ." in command)
+    assert "--require-hashes" in build_command
+    assert "--require-hashes" in runtime_command
+    assert "--no-deps" in project_command
+    assert "--no-build-isolation" in project_command
+    assert commands.index(build_command) < commands.index(runtime_command)
+    assert commands.index(runtime_command) < commands.index(project_command)
+
+
+def test_build_requirements_does_not_duplicate_no_build_isolation_or_no_deps(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    spec = _spec(
+        build_requirements=("requirements-build.txt",),
+        install_args=("--no-build-isolation", "--no-deps", "-e", "."),
+    )
+    runner = RunRecorder()
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    project_argv = next(call[0] for call in runner.calls if "-e" in call[0])
+    assert project_argv.count("--no-build-isolation") == 1
+    assert project_argv.count("--no-deps") == 1
+
+
+def test_build_requirements_alone_passes_no_deps_and_no_build_isolation(tmp_path: Path) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    spec = _spec(build_requirements=("requirements-build.txt",))
+    runner = RunRecorder()
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    project_argv = next(call[0] for call in runner.calls if "-e" in call[0])
+    assert "--no-deps" in project_argv
+    assert "--no-build-isolation" in project_argv
+
+
+def test_missing_build_requirements_file_stops_before_any_subprocess(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = _spec(build_requirements=("requirements-build.txt",))
+    runner = RunRecorder()
+
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        spec,
+        exec_fn=ExecRecorder(),
+        run=runner,
+        uv="/fake/uv",
+        current=(3, 11, 13),
+        probe=lambda _exe: None,
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert code == 5
+    assert report["reason"] == "build_requirements_failed"
+    assert "requirements-build.txt" in report["detail"]
+    assert runner.calls == []
+
+
+def test_missing_runtime_requirements_file_stops_before_moving_venv_or_subprocesses(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = _spec(requirements=("requirements-runtime.txt",))
+    _fake_venv(tmp_path, spec)
+    execs = ExecRecorder()
+    runner = RunRecorder()
+
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        spec,
+        exec_fn=execs,
+        run=runner,
+        uv="/fake/uv",
+        current=(3, 11, 13),
+        probe=lambda _exe: (3, 9, 6),
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert code == 5
+    assert report["reason"] == "runtime_requirements_failed"
+    assert "requirements-runtime.txt" in report["detail"]
+    assert (tmp_path / ".venv").is_dir()
+    assert not (tmp_path / ".venv.previous").exists()
+    assert runner.calls == []
+    assert execs.calls == []
+
+
+def test_build_requirements_failure_stops_before_runtime_and_project(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
+    spec = _spec(
+        build_requirements=("requirements-build.txt",),
+        requirements=("requirements-runtime.txt",),
+    )
+    runner = RunRecorder(failures={"requirements-build.txt"})
+
+    code = bootstrap(
+        ["--install-python"],
+        tmp_path,
+        spec,
+        exec_fn=ExecRecorder(),
+        run=runner,
+        uv="/fake/uv",
+        current=(3, 11, 13),
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert code == 5
+    assert report["reason"] == "build_requirements_failed"
+    assert not any("requirements-runtime.txt" in command for command in runner.commands)
+    assert not any("--no-deps" in command for command in runner.commands)
+
+
+def test_backwards_compat_build_requirements_in_requirements_and_install_args(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
+    spec = _spec(
+        requirements=("requirements-build.txt", "requirements-runtime.txt"),
+        install_args=("--no-build-isolation", "-e", "."),
+    )
+    runner = RunRecorder()
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    commands = runner.commands
+    req_command = next(command for command in commands if "--require-hashes" in command)
+    assert "-r requirements-build.txt -r requirements-runtime.txt" in req_command
+    project_argv = next(call[0] for call in runner.calls if "-e" in call[0])
+    assert "--no-deps" in project_argv
+    assert project_argv.count("--no-build-isolation") == 1
+
+
+def test_build_requirements_run_on_the_repair_path(tmp_path: Path) -> None:
+    (tmp_path / "requirements-build.txt").write_text("hatchling==1.27.0\n", encoding="utf-8")
+    (tmp_path / "requirements-runtime.txt").write_text("mcp==1.0.0\n", encoding="utf-8")
+    spec = _spec(
+        build_requirements=("requirements-build.txt",),
+        requirements=("requirements-runtime.txt",),
+    )
+    _fake_venv(tmp_path, spec)
+    runner = ScriptedRunner([1, 0, 0, 0, 0])
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    commands = runner.commands
+    build_command = next(command for command in commands if "requirements-build.txt" in command)
+    runtime_command = next(command for command in commands if "requirements-runtime.txt" in command)
+    project_command = next(command for command in commands if "-e ." in command)
+    assert "--no-deps" in project_command
+    assert "--no-build-isolation" in project_command
+    assert commands.index(build_command) < commands.index(runtime_command)
+    assert commands.index(runtime_command) < commands.index(project_command)
+    assert not any("python install" in command for command in commands)
+    assert not (tmp_path / ".python-version").exists()
+
+
+def test_ready_venv_skips_build_requirements_check_and_install(tmp_path: Path) -> None:
+    spec = _spec(build_requirements=("requirements-build.txt",))
+    _fake_venv(tmp_path, spec)
+    runner = RunRecorder()
+
+    result = provision(
+        tmp_path,
+        spec,
+        uv="/fake/uv",
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    assert result["ok"] is True
+    assert result["ran_install"] is False
+    assert result["steps"] == []
+
+
+def test_double_dash_args_are_not_reparsed_after_exec_handoff(tmp_path: Path) -> None:
+    """Post-``--`` arguments must not be re-parsed as bootstrap flags on re-entry."""
+
+    seen: list[list[str]] = []
+    probed: list[str] = []
+
+    def main(args: list[str]) -> int:
+        seen.append(args)
+        return 0
+
+    def record_probe(exe: str) -> tuple[int, int, int]:
+        probed.append(exe)
+        return (3, 15, 2)
+
+    spec = _spec(package_main=main)
+    python = _fake_venv(tmp_path, spec)
+    first_host = FakeHost(current=(3, 11, 13), probe=record_probe)
+
+    code = bootstrap(
+        ["--", "--python=/evil/python", "--install-python"],
+        tmp_path,
+        spec,
+        _host=first_host,
+    )
+    assert code == 0
+    assert len(first_host.execs.calls) == 1
+    _path, argv, env = first_host.execs.calls[0]
+    assert argv == [
+        str(python),
+        str(tmp_path / "first_run.py"),
+        "--python=/evil/python",
+        "--install-python",
+    ]
+    assert env[core._HANDOFF_ENV_VAR] == spec.env_var
+
+    # Simulate re-entering bootstrap() in the exec'd child process via an isolated FakeHost.
+    probed.clear()
+    reentry_host = FakeHost(env=env, current=(3, 15, 2), probe=record_probe)
+
+    reentry_code = bootstrap(argv[2:], tmp_path, spec, _host=reentry_host)
+    assert reentry_code == 0
+    assert probed == []
+    assert reentry_host.execs.calls == []
+    assert seen == [["--python=/evil/python", "--install-python"]]
+    assert core._HANDOFF_ENV_VAR not in reentry_host.env
+
+
+def test_provision_direct_caller_gets_complete_diagnostics_and_uv_tip(tmp_path: Path) -> None:
+    """Direct ``provision()`` callers receive ``installed=False`` and the old-uv tip."""
+
+    host = FakeHost(run=UvVersionRunner("0.11.27"), probe=lambda _exe: None)
+
+    result = provision(tmp_path, _spec(), _host=host)
+
+    assert result["ok"] is False
+    assert result["installed"] is False
+    assert result["reason"] == "provision_failed"
+    assert "0.11.27" in result["tip"]
+    assert "uv self update" in result["tip"]
+
+
+def test_bootstrap_selects_windows_venv_layout_through_host_seam(tmp_path: Path) -> None:
+    """Cross-platform venv layout works through the Host seam without patching ``os``."""
+
+    spec = _spec()
+    win_python = tmp_path / ".venv" / "Scripts" / "python.exe"
+    win_python.parent.mkdir(parents=True)
+    win_python.write_text("", encoding="utf-8")
+    host = FakeHost(is_windows=True, current=(3, 11, 13), probe=lambda _exe: (3, 15, 2))
+
+    code = bootstrap([], tmp_path, spec, _host=host)
+
+    assert code == 0
+    assert host.execs.calls[0][0] == str(win_python)
+
+
+def test_double_dash_args_survive_real_exec_handoff_without_hijack(tmp_path: Path) -> None:
+    """Real subprocess handoff must not interpret post-``--`` flags on re-entry."""
+
+    script, counter = _write_probe(
+        tmp_path,
+        "import json\n"
+        "spec = BootstrapSpec(app='probe', entrypoint='entry.py')\n"
+        "raise SystemExit(\n"
+        "    bootstrap(sys.argv[1:], Path(__file__).resolve().parent, spec, current=(3, 15, 2))\n"
+        ")\n",
+    )
+    root = Path(__file__).resolve().parents[1]
+    clean = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {"MCP_BOOTSTRAP_INTERPRETER", "EXAMPLE_MCP_INTERPRETER", core._HANDOFF_ENV_VAR}
+    }
+    completed = subprocess.run(
+        [sys.executable, str(script), "--", "--python=/nonexistent/hijack", "--install-python"],
+        cwd=str(tmp_path),
+        env={**clean, "PYTHONPATH": str(root / "src")},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    report = json.loads(completed.stdout)
+    assert completed.returncode == 7
+    assert report["reason"] == "missing_continuation"
+    assert int(counter.read_text(encoding="utf-8")) == 2
+
+
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_fake_venv_and_fake_host_stay_aligned_across_platforms(
+    tmp_path: Path, is_windows: bool
+) -> None:
+    """Both POSIX and Windows venv layouts must resolve cleanly through FakeHost."""
+
+    spec = _spec()
+    host = FakeHost(is_windows=is_windows, current=(3, 11, 13), probe=lambda _exe: (3, 15, 2))
+    expected_python = _fake_venv(tmp_path, spec, host=host)
+
+    code = bootstrap([], tmp_path, spec, _host=host)
+
+    assert code == 0
+    assert host.execs.calls[0][0] == str(expected_python)
+    assert FakeHost().is_windows is (os.name == "nt")
+
+
+def _make_tar_gz(entries: list[tuple[str, bytes, int]]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, content, entry_type in entries:
+            info = tarfile.TarInfo(name=name)
+            info.type = bytes([entry_type]) if isinstance(entry_type, int) else tarfile.REGTYPE
+            if entry_type == 2:  # SYMTYPE
+                info.type = tarfile.SYMTYPE
+                info.linkname = "/etc/passwd"
+                tar.addfile(info)
+            else:
+                info.type = tarfile.REGTYPE
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+def _make_zip(entries: list[tuple[str, bytes, int]]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w") as zf:
+        for name, content, ext_attr in entries:
+            info = zipfile.ZipInfo(name)
+            info.external_attr = ext_attr
+            zf.writestr(info, content)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("platform_key", "is_windows", "exe_name"),
+    [
+        ("darwin-arm64", False, "uv"),
+        ("windows-x86_64", True, "uv.exe"),
+    ],
+)
+def test_provision_downloads_verifies_and_extracts_uv_when_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_key: str,
+    is_windows: bool,
+    exe_name: str,
+) -> None:
+    if is_windows:
+        archive = _make_zip([(exe_name, b"fake-uv-exe", 0)])
+        archive_name = "uv-x86_64-pc-windows-msvc.zip"
+    else:
+        archive = _make_tar_gz([(f"uv-aarch64-apple-darwin/{exe_name}", b"fake-uv-bin", 0)])
+        archive_name = "uv-aarch64-apple-darwin.tar.gz"
+    digest = hashlib.sha256(archive).hexdigest()
+    monkeypatch.setitem(core.UV_SHA256, platform_key, (archive_name, digest))
+
+    downloads: list[str] = []
+    runner = RunRecorder()
+    host = FakeHost(
+        uv=None,
+        is_windows=is_windows,
+        platform_key=platform_key,
+        download_fn=lambda url, _timeout: downloads.append(url) or archive,
+        run=runner,
+        current=(3, 11, 13),
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    code = bootstrap(["--install-python"], tmp_path, _spec(), _host=host)
+
+    assert code == 0
+    assert downloads == [f"{core.UV_DOWNLOAD_BASE}/{core.UV_VERSION}/{archive_name}"]
+    installed_uv = tmp_path / ".uv-bin" / exe_name
+    assert installed_uv.is_file()
+    assert runner.calls[0][0][0] == str(installed_uv)
+
+
+def test_provision_replaces_old_uv_with_pinned_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _make_tar_gz([("uv-aarch64-apple-darwin/uv", b"fresh-uv", 0)])
+    digest = hashlib.sha256(archive).hexdigest()
+    monkeypatch.setitem(core.UV_SHA256, "darwin-arm64", ("uv-aarch64-apple-darwin.tar.gz", digest))
+
+    calls: list[list[str]] = []
+
+    def runner(
+        command: list[str], _cwd: Path, _env: dict[str, str], _timeout: int
+    ) -> dict[str, Any]:
+        calls.append(command)
+        if command == ["/old/uv", "--version"]:
+            return {"returncode": 0, "stdout": "uv 0.11.27\n", "stderr": ""}
+        return {"returncode": 0, "stdout": "", "stderr": ""}
+
+    host = FakeHost(
+        uv="/old/uv",
+        is_windows=False,
+        platform_key="darwin-arm64",
+        download_fn=lambda _url, _t: archive,
+        run=runner,
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    result = provision(tmp_path, _spec(), _host=host)
+
+    assert result["ok"] is True
+    expected_uv = str(tmp_path / ".uv-bin" / "uv")
+    assert any(cmd[0] == expected_uv and cmd[1:3] == ["python", "install"] for cmd in calls)
+
+
+def test_provision_respects_no_uv_download_env_and_download_uv_flag(tmp_path: Path) -> None:
+    host_env = FakeHost(
+        env={core._NO_UV_DOWNLOAD_ENV: "1"},
+        uv=None,
+        platform_key="darwin-arm64",
+        download_fn=lambda *_args: pytest.fail("download must not run when disabled"),
+    )
+    res_env = provision(tmp_path, _spec(), _host=host_env)
+    assert res_env["ok"] is False
+    assert res_env["reason"] == "needs_uv"
+
+    host_flag = FakeHost(
+        uv=None,
+        platform_key="darwin-arm64",
+        download_fn=lambda *_args: pytest.fail("download must not run when download_uv=False"),
+    )
+    res_flag = provision(tmp_path, _spec(download_uv=False), _host=host_flag)
+    assert res_flag["ok"] is False
+    assert res_flag["reason"] == "needs_uv"
+
+
+def test_provision_rejects_uv_hash_mismatch_and_network_errors(tmp_path: Path) -> None:
+    bad_archive = _make_tar_gz([("uv-aarch64-apple-darwin/uv", b"tampered", 0)])
+    host_mismatch = FakeHost(
+        uv=None,
+        is_windows=False,
+        platform_key="darwin-arm64",
+        download_fn=lambda _url, _t: bad_archive,
+    )
+    res_mismatch = provision(tmp_path, _spec(), _host=host_mismatch)
+    assert res_mismatch["ok"] is False
+    assert res_mismatch["reason"] == "provision_failed"
+    assert "SHA-256 mismatch" in res_mismatch["detail"]
+    assert not (tmp_path / ".uv-bin" / "uv").exists()
+
+    def failing_download(_url: str, _t: int) -> bytes:
+        raise OSError("failed fetching https://user:secret_pw@example.com/uv.tar.gz")
+
+    host_net = FakeHost(
+        uv=None,
+        is_windows=False,
+        platform_key="darwin-arm64",
+        download_fn=failing_download,
+    )
+    res_net = provision(tmp_path, _spec(), _host=host_net)
+    assert res_net["ok"] is False
+    assert res_net["reason"] == "provision_failed"
+    assert "secret_pw" not in res_net["detail"]
+    assert "***@" in res_net["detail"]
+
+
+@pytest.mark.parametrize(
+    ("platform_key", "is_windows", "archive_name", "payload_fn"),
+    [
+        (
+            "darwin-arm64",
+            False,
+            "uv-aarch64-apple-darwin.tar.gz",
+            lambda: _make_tar_gz([("../evil", b"x", 0), ("uv", b"uv", 0)]),
+        ),
+        (
+            "darwin-arm64",
+            False,
+            "uv-aarch64-apple-darwin.tar.gz",
+            lambda: _make_tar_gz([("uv-dir/uv", b"", 2)]),
+        ),
+        (
+            "darwin-arm64",
+            False,
+            "uv-aarch64-apple-darwin.tar.gz",
+            lambda: _make_tar_gz([("uv-dir/other", b"x", 0)]),
+        ),
+        (
+            "windows-x86_64",
+            True,
+            "uv-x86_64-pc-windows-msvc.zip",
+            lambda: _make_zip([("../evil.exe", b"x", 0), ("uv.exe", b"x", 0)]),
+        ),
+        (
+            "windows-x86_64",
+            True,
+            "uv-x86_64-pc-windows-msvc.zip",
+            lambda: _make_zip([("uv.exe", b"symlink", 0o120777 << 16)]),
+        ),
+        (
+            "windows-x86_64",
+            True,
+            "uv-x86_64-pc-windows-msvc.zip",
+            lambda: _make_zip([("other.exe", b"x", 0)]),
+        ),
+    ],
+)
+def test_provision_rejects_unsafe_or_incomplete_uv_archives(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_key: str,
+    is_windows: bool,
+    archive_name: str,
+    payload_fn: Callable[[], bytes],
+) -> None:
+    archive = payload_fn()
+    digest = hashlib.sha256(archive).hexdigest()
+    monkeypatch.setitem(core.UV_SHA256, platform_key, (archive_name, digest))
+
+    host = FakeHost(
+        uv=None,
+        is_windows=is_windows,
+        platform_key=platform_key,
+        download_fn=lambda _url, _t: archive,
+    )
+    result = provision(tmp_path, _spec(), _host=host)
+    assert result["ok"] is False
+    assert result["reason"] == "provision_failed"
+    assert not (tmp_path / "evil").exists()
+    assert not (tmp_path / ".uv-bin" / ("uv.exe" if is_windows else "uv")).exists()
+
+
+def test_no_consent_never_downloads_uv(tmp_path: Path) -> None:
+    host = FakeHost(
+        uv=None,
+        platform_key="darwin-arm64",
+        download_fn=lambda *_args: pytest.fail("download must not run without consent"),
+        current=(3, 11, 13),
+        probe=lambda _exe: None,
+    )
+    code = bootstrap([], tmp_path, _spec(), _host=host)
+    assert code == 3
+    assert host.reports[0]["reason"] == "python_too_old"

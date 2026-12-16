@@ -1,5 +1,191 @@
 # Changelog
 
+## 0.4.0 — 2026-12-16
+
+Zero-Python and zero-`uv` bootstrap support with Python-free starter scripts (`bootstrap.sh`, `bootstrap.ps1`), SHA-256-verified project-local `uv` provisioning, three-file vendoring, and full contract/threat-model alignment while preserving all v0.3.4 contracts and exit codes.
+
+### Added
+
+- **Python-free starter scripts (`bootstrap.sh` / `bootstrap.ps1`):** Added
+  vendored POSIX `sh` and PowerShell 5.1+ / 7+ starters under
+  `src/python_mcp_bootstrap/` with configurable defaults (`ENTRYPOINT`, `PIN`,
+  `REQUIRED`, `VENV_DIR`, `PYTHON_DIR`, `UV_BIN_DIR`), clean forwarding of
+  unknown CLI flags, safe detection order (`.venv` → `uv >= UV_MIN_FOR_PIN` →
+  existing Python `>= REQUIRED`), macOS Xcode CLT check (`xcode-select -p`)
+  before touching `/usr/bin/python3`, Windows Store alias filtering, and
+  credential-redacted error reporting.
+- **Consented, SHA-256-verified `uv` provisioning in `core.py`:** Added
+  `UV_BIN_DIR = ".uv-bin"`, `UV_VERSION = "0.13.7"`, `UV_DOWNLOAD_BASE`,
+  `UV_SHA256` manifest, `BootstrapSpec.uv_bin_dir`, and
+  `BootstrapSpec.download_uv`. After `--install-python` consent, missing or
+  outdated `uv` is downloaded over HTTPS, verified against the embedded SHA-256
+  digest, safely extracted (rejecting path traversal, symlinks, hardlinks, and
+  oversized entries) into `root / spec.uv_bin_dir`, or falls back cleanly to
+  `needs_uv` / `provision_failed`.
+- **Three-file vendoring & manifest sync:** Extended `scripts/vendor.py` with
+  `--with-starters`, `--starters-dir`, `VENDOR.json` `"files"` SHA-256 tracking,
+  and `check_uv_manifest_sync()`.
+
+### Changed
+
+- Updated `find_uv(root=None, *, uv_bin_dir=UV_BIN_DIR, min_version=UV_MIN_FOR_PIN)`
+  to search `root / uv_bin_dir` first and prefer candidates meeting
+  `UV_MIN_FOR_PIN`, while keeping `python_mcp_bootstrap --check` subprocess-free
+  via `min_version=None`.
+- Updated `docs/contract.md`, `docs/integration.md`, `THREAT-MODEL.md`,
+  `README.md`, `SECURITY.md`, and `GLOSSARY.md` to document starter scripts,
+  `uv_bin_dir`, `download_uv`, and three-file vendoring.
+
+## 0.3.4 — 2026-12-13
+
+Python 3.9+ import and runtime compatibility for the vendored bootstrap core so consumer wrappers running on older system interpreters cleanly report `python_too_old` and support `--install-python`.
+
+### Fixed
+
+- Made `src/python_mcp_bootstrap/core.py` (vendored as `python_mcp_bootstrap.py`)
+  importable and runnable on Python 3.9+ while keeping the module stdlib-only,
+  single-file, and compliant with `ruff` `UP` rules targeting `py312`:
+  - String-quoted the union return types in `Probe` and `Exec` so module-level
+    type aliases no longer evaluate PEP 604 `|` unions at import time on
+    Python 3.9.
+  - Dropped `slots=True` from `@dataclass(frozen=True)` on `BootstrapSpec`,
+    `_Outcome`, `_VenvState`, and `_ParsedArgs`.
+- Kept `REQUIRED = (3, 12, 0)`, `PIN = "3.15"`, JSON report payloads, and exit
+  codes unchanged.
+
+### Added
+
+- Added `test_core_stays_parseable_on_python_39` in `tests/test_core.py` and
+  `test_vendored_example_runs_on_real_python_39` in `tests/test_examples.py`
+  to exercise real Python 3.9 `python_too_old` reporting and `--install-python`
+  provisioning into a Python 3.12+ `.venv`.
+- Added the `py39-smoke` CI job in `.github/workflows/ci.yml` to test the
+  vendored example wrapper on real Python 3.9 against real `uv`.
+
+### Docs
+
+- Updated `core.py`, `README.md`, `CONTRIBUTING.md`, `docs/integration.md`, and
+  `docs/version-policy.md` to document that `core.py` stays Python 3.9+
+  compatible so pre-install wrappers can detect older interpreters and
+  provision the pinned Python (`3.15` by default).
+
+## 0.3.3 — 2026-12-12
+
+Internal deepening of the bootstrap engine, release checker, and vendoring tooling, plus canonical local check runner and cross-platform test guardrails.
+
+### Changed
+
+- Deepened `core.py` so `.venv` inspection runs once per bootstrap pass,
+  consolidated local environment interactions behind the internal `_Host` seam,
+  and aligned `cli.py` `--check` floor formatting (`>=3.12` via `floor_text`)
+  (#53).
+- Deepened `scripts/release_check.py` with `VersionPolicy` and `ReleaseStore`
+  seams and `scripts/vendor.py` with a single-read `SourceSnapshot` (#53).
+
+### Added
+
+- Added `GLOSSARY.md` defining the repository's domain language (#53).
+- Added canonical local check runner (`scripts/check.py`), CI failed-job log
+  helper (`scripts/ci_failed_log.sh`), `AGENTS.md`, `CODING_STANDARDS.md`,
+  `mirrors-mypy` pre-commit hook, and Windows fixture regression guards (#54).
+
+## 0.3.2 — 2026-12-12
+
+Provisioning edge-case fixes, early runtime requirements validation, release-check hardening, and documentation alignment.
+
+### Fixed
+
+- `_move_aside()` now checks `backup.exists() or backup.is_symlink()` so
+  dangling symlinks at `.venv.previous` or `.venv.previous-N` are skipped
+  instead of colliding when moving a mismatched `.venv` aside (#48).
+- `bootstrap()` now gates the `UV_MIN_FOR_PIN` version probe and
+  `uv self update` tip so it only runs when `spec.pin` is at or above default
+  `PIN` (`3.15`) (#50).
+
+### Changed
+
+- `provision()` now validates that all `BootstrapSpec.requirements` files exist
+  inside `root` before moving `.venv` aside or starting any `uv` subprocess,
+  returning `runtime_requirements_failed` (exit `5`) early (#51).
+- `scripts/release_check.py` now enforces that `SECURITY.md` lists the current
+  `<major>.<minor>.x` line as supported (updating `SECURITY.md` to `0.3.x`) and
+  generalizes `LOCAL_PATTERNS` to generic local volume/user-home path prefixes
+  and GitHub OAuth / personal access token prefixes (#49).
+
+### Docs
+
+- Aligned `docs/contract.md` Step 2 (repair-in-place for a floor-meeting
+  `.venv` missing the app), `docs/integration.md` (`--python` precedes
+  `install_args`), and `docs/version-policy.md` (generic consumer-repository
+  wording) (#47).
+
+## 0.3.1 — 2026-12-11
+
+Security hardening for exec handoff argument handling and diagnostic credential redaction.
+
+### Fixed
+
+- **Security:** Preserved the end-of-options (`--`) boundary across `_exec()`
+  handoffs in `bootstrap()` by passing a one-time internal handoff marker
+  (`_MCP_BOOTSTRAP_HANDED_OFF`) that is popped on re-entry, preventing
+  forwarded post-`--` application arguments from being re-parsed as
+  bootstrap flags (`--python`, `--install-python`) in unconditional
+  wrappers.
+- **Security:** Hardened `_redact()` and `_step()` in `core.py` to mask
+  multi-parameter `Authorization: Digest` headers, quoted/JSON/dict
+  `Authorization` and `Proxy-Authorization` headers, quoted `Bearer`
+  tokens, `Cookie`/`Set-Cookie` headers, additional HTTP auth schemes
+  (`Negotiate`, `NTLM`, `OAuth`, `ApiKey`, `AWS4-HMAC-SHA256`, and custom
+  schemes), CamelCase/plural secret field names, JSON-escaped keys and
+  quoted values with escaped quotes, space-delimited secret flags and
+  `.netrc`-style entries, and multi-word or split command-line secret
+  arguments.
+
+### Added
+
+- Added repository threat model (`THREAT-MODEL.md`) documenting principals,
+  assets, surfaces, invariants, and accepted boundaries.
+
+## 0.3.0 — 2026-12-11
+
+Supply-chain hardening for hash-pinned downstream installs and minor-line
+product provisioning.
+
+### Fixed
+
+- **Security:** Dropped `--seed` from `uv venv` in `provision()`. Because
+  `provision()` already runs `uv pip install --python <venv_python> ...`,
+  seeding `pip` inside the venv was unnecessary and bypassed
+  `--require-hashes` by fetching unpinned, unhashed `pip` from PyPI.
+
+### Added
+
+- `BootstrapSpec.build_requirements`: optional project-relative, hash-pinned
+  PEP 517 build requirement files. When configured, `provision()` validates
+  that all `build_requirements` files exist before modifying `.venv` or running
+  install steps, installs them with `uv pip install --require-hashes -r <file>`
+  before runtime `requirements`, and runs the project install with
+  `--no-build-isolation` and `--no-deps` (deduplicated if already present in
+  `install_args`). Missing or failing build requirement installs return
+  `build_requirements_failed` (exit `5`) before runtime requirements or the
+  project install.
+- Preserved full backwards compatibility for downstream callers that place build
+  requirements inside `requirements` and `"--no-build-isolation"` inside
+  `install_args`.
+
+### Changed
+
+- Switched `core.PIN` from `"3.15.2"` to the `"3.15"` minor line so newly
+  provisioned environments automatically receive `3.15.x` security patches via
+  `uv` without breaking users on older `uv` versions. Build and release CI jobs
+  keep an exact `3.15.2` patch pin for reproducible artifacts.
+
+### Docs
+
+- Updated `docs/contract.md`, `docs/integration.md`, `docs/version-policy.md`,
+  `CONTRIBUTING.md`, and `README.md` for unseeded `uv venv`,
+  `build_requirements`, and the `3.15` provisioning line.
+
 ## 0.2.1 — 2026-11-22
 
 The release check verifies the distributions about to be published, and the

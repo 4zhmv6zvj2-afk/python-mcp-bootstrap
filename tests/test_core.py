@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import ast
+import io
 import os
 import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -84,12 +84,15 @@ def test_spec_defaults_are_the_shared_contract() -> None:
     assert spec.pin == PIN
     assert spec.install_args == ("-e", ".")
     assert spec.requirements == ()
+    assert spec.build_requirements == ()
     assert spec.verify_import is None
     assert spec.card == CARD
     assert spec.repair_card == REPAIR_CARD
     assert spec.venv_dir == ".venv"
     assert spec.python_dir == ".uv-python"
     assert spec.pin_file == ".python-version"
+    assert spec.uv_bin_dir == ".uv-bin"
+    assert spec.download_uv is True
 
 
 def test_spec_default_card_follows_a_pin_override() -> None:
@@ -99,7 +102,7 @@ def test_spec_default_card_follows_a_pin_override() -> None:
 
     assert default.card == CARD
     assert "3.16.1" in overridden.card
-    assert "3.15.2" not in overridden.card
+    assert f"Python {PIN} " not in overridden.card
     assert custom.card == "Continue?"
 
 
@@ -141,6 +144,12 @@ def test_spec_rejects_empty_app_and_bad_pin() -> None:
         BootstrapSpec(app="example-mcp", card=" ")
     with pytest.raises(ValueError, match="repair_card"):
         BootstrapSpec(app="example-mcp", repair_card=" ")
+    with pytest.raises(ValueError, match="uv_bin_dir"):
+        BootstrapSpec(app="example-mcp", uv_bin_dir=" ")
+    with pytest.raises(ValueError, match="uv_bin_dir"):
+        BootstrapSpec(app="example-mcp", uv_bin_dir="../uv-bin")
+    with pytest.raises(ValueError, match="download_uv"):
+        BootstrapSpec(app="example-mcp", download_uv="yes")  # type: ignore[arg-type]
 
 
 def test_spec_requirements_are_copied_and_validated() -> None:
@@ -154,6 +163,19 @@ def test_spec_requirements_are_copied_and_validated() -> None:
     for bad in ("", "  ", "/etc/passwd", "C:\\tmp\\x", "../x", "..\\x"):
         with pytest.raises(ValueError, match="requirements"):
             BootstrapSpec(app="example-mcp", requirements=(bad,))
+
+
+def test_spec_build_requirements_are_copied_and_validated() -> None:
+    spec = BootstrapSpec(app="example-mcp", build_requirements=["requirements-build.txt"])
+    assert spec.build_requirements == ("requirements-build.txt",)
+    with pytest.raises(FrozenInstanceError):
+        spec.build_requirements = ()  # type: ignore[misc]
+
+    with pytest.raises(ValueError, match="build_requirements"):
+        BootstrapSpec(app="example-mcp", build_requirements="requirements-build.txt")  # type: ignore[arg-type]
+    for bad in ("", "  ", "/etc/passwd", "C:\\tmp\\x", "../x", "..\\x"):
+        with pytest.raises(ValueError, match="build_requirements"):
+            BootstrapSpec(app="example-mcp", build_requirements=(bad,))
 
 
 @pytest.mark.parametrize(
@@ -176,20 +198,35 @@ def test_spec_is_frozen() -> None:
         spec.app = "other"  # type: ignore[misc]
 
 
-def test_venv_python_uses_posix_layout(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(core, "os", SimpleNamespace(name="posix"))
-    assert venv_python(Path("/tmp/project")) == Path("/tmp/project/.venv/bin/python")
-    assert venv_python(Path("/tmp/project"), "env") == Path("/tmp/project/env/bin/python")
+def test_venv_python_uses_posix_layout() -> None:
+    assert core._venv_python_for_platform(Path("/tmp/project"), ".venv", is_windows=False) == Path(
+        "/tmp/project/.venv/bin/python"
+    )
+    assert core._venv_python_for_platform(Path("/tmp/project"), "env", is_windows=False) == Path(
+        "/tmp/project/env/bin/python"
+    )
 
 
-def test_venv_python_uses_windows_layout(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(core, "os", SimpleNamespace(name="nt"))
-    assert venv_python(Path("C:/project")) == Path("C:/project/.venv/Scripts/python.exe")
+def test_venv_python_uses_windows_layout() -> None:
+    assert core._venv_python_for_platform(Path("C:/project"), ".venv", is_windows=True) == Path(
+        "C:/project/.venv/Scripts/python.exe"
+    )
+    expected = (
+        Path("/tmp/project/.venv/Scripts/python.exe")
+        if os.name == "nt"
+        else Path("/tmp/project/.venv/bin/python")
+    )
+    assert venv_python(Path("/tmp/project")) == expected
 
 
 def test_find_uv_prefers_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(core.shutil, "which", lambda _name: "/fake/uv")
     assert find_uv() == "/fake/uv"
+
+
+def test_core_stays_parseable_on_python_39() -> None:
+    source = Path(core.__file__).read_text(encoding="utf-8")
+    ast.parse(source, filename=str(core.__file__), feature_version=(3, 9))
 
 
 def test_core_stays_parseable_on_python_312() -> None:
@@ -252,15 +289,92 @@ def test_find_uv_returns_none_when_nothing_exists(
     assert find_uv() is None
 
 
-def test_verify_command_is_isolated() -> None:
-    spec = BootstrapSpec(app="example-mcp", verify_import="example_mcp")
-    python = Path("/venv/bin/python")
-    command = core._verify_command(python, spec)
+@pytest.mark.skipif(os.name == "nt", reason="POSIX uv path")
+def test_find_uv_prefers_project_bin_and_min_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    local_uv = project / ".uv-bin" / "uv"
+    local_uv.parent.mkdir(parents=True)
+    local_uv.write_text("#!/bin/sh\necho 'uv 0.13.7'\n", encoding="utf-8")
+    local_uv.chmod(0o755)
 
-    assert command is not None
-    assert command[0] == str(python)
-    assert command[1:4] == ["-I", "-P", "-c"]
-    assert "import_module('example_mcp')" in command[-1]
+    old_uv = tmp_path / "old" / "uv"
+    old_uv.parent.mkdir(parents=True)
+    old_uv.write_text("#!/bin/sh\necho 'uv 0.11.27'\n", encoding="utf-8")
+    old_uv.chmod(0o755)
+
+    good_uv = tmp_path / "home" / ".local" / "bin" / "uv"
+    good_uv.parent.mkdir(parents=True)
+    good_uv.write_text("#!/bin/sh\necho 'uv 0.13.7'\n", encoding="utf-8")
+    good_uv.chmod(0o755)
+
+    monkeypatch.setattr(core.shutil, "which", lambda _name: str(old_uv))
+    monkeypatch.setattr(core.Path, "home", classmethod(lambda _cls: tmp_path / "home"))
+
+    # Project-local .uv-bin is checked first.
+    assert find_uv(project) == str(local_uv)
+    # Without project .uv-bin, prefers ~/.local/bin (0.13.7) over PATH (0.11.27).
+    local_uv.unlink()
+    assert find_uv(project) == str(good_uv)
+    # With min_version=None, returns the first candidate without probing.
+    assert find_uv(project, min_version=None) == str(old_uv)
+    # When no candidate meets min_version, falls back to the first candidate.
+    good_uv.unlink()
+    assert find_uv(project) == str(old_uv)
+
+
+@pytest.mark.parametrize(
+    ("plat", "machine", "expected"),
+    [
+        ("darwin", "arm64", "darwin-arm64"),
+        ("darwin", "x86_64", "darwin-x86_64"),
+        ("darwin", "ppc", None),
+        ("linux", "x86_64", "linux-x86_64"),
+        ("linux", "aarch64", "linux-aarch64"),
+        ("linux", "armv7l", None),
+        ("win32", "AMD64", "windows-x86_64"),
+        ("win32", "ARM64", "windows-arm64"),
+        ("win32", "x86", None),
+        ("freebsd14", "amd64", None),
+    ],
+)
+def test_current_platform_key_maps_supported_hosts(
+    monkeypatch: pytest.MonkeyPatch, plat: str, machine: str, expected: str | None
+) -> None:
+    monkeypatch.setattr(sys, "platform", plat)
+    monkeypatch.setattr(core.platform, "machine", lambda: machine)
+    assert core._current_platform_key() == expected
+
+
+def test_download_https_rejects_non_https_and_oversized_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="non-HTTPS"):
+        core._download_https("http://example.com/uv.tar.gz", 10)
+
+    class FakeResponse(io.BytesIO):
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+    monkeypatch.setattr(
+        core.urllib.request,
+        "urlopen",
+        lambda _req, timeout: FakeResponse(b"ok-bytes"),
+    )
+    assert core._download_https("https://example.com/uv.tar.gz", 10) == b"ok-bytes"
+
+    monkeypatch.setattr(core, "_MAX_UV_ARCHIVE_BYTES", 4)
+    monkeypatch.setattr(
+        core.urllib.request,
+        "urlopen",
+        lambda _req, timeout: FakeResponse(b"too-many-bytes"),
+    )
+    with pytest.raises(ValueError, match="exceeds"):
+        core._download_https("https://example.com/uv.tar.gz", 10)
 
 
 def test_isolated_verify_still_imports_site_packages(tmp_path: Path) -> None:
@@ -271,12 +385,15 @@ def test_isolated_verify_still_imports_site_packages(tmp_path: Path) -> None:
     is guaranteed to be installed for the running interpreter.
     """
 
-    spec = BootstrapSpec(app="example-mcp", verify_import="pytest")
-    command = core._verify_command(Path(sys.executable), spec)
-    assert command is not None
-
-    result = core.run_command(command, tmp_path, dict(os.environ), 60)
-    assert result["returncode"] == 0
+    ran: list[list[str]] = []
+    spec = BootstrapSpec(
+        app="example-mcp",
+        verify_import="pytest",
+        package_main=lambda args: ran.append(args) or 0,
+    )
+    code = core.bootstrap([], tmp_path, spec)
+    assert code == 0
+    assert ran == [[]]
 
 
 def test_uv_install_is_a_human_tip_only() -> None:
@@ -418,7 +535,8 @@ def test_spec_rejects_a_bad_required(bad_required: object) -> None:
     ],
 )
 def test_redact_masks_url_userinfo(text: str) -> None:
-    masked = core._redact(text)
+    outcome = core._outcome("provision_failed", BootstrapSpec(app="example-mcp"), detail=text)
+    masked = outcome.payload["detail"]
     assert "s3cret" not in masked
     assert "pa/ss" not in masked
     assert "p@ss" not in masked
@@ -426,40 +544,111 @@ def test_redact_masks_url_userinfo(text: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("text", "leaked"),
     [
-        "Authorization: Basic dXNlcjpwYXNzd29yZA==",
-        "Proxy-Authorization: Basic cHJveHk6cGFzcw==",
-        "Authorization: Bearer abcdefghijklmnop",
-        "Authorization: Token tok_1234567890",
-        'Authorization: Digest username="u"',
+        ("Authorization: Basic dXNlcjpwYXNzd29yZA==", ("dXNlcjpwYXNzd29yZA==",)),
+        ("Proxy-Authorization: Basic cHJveHk6cGFzcw==", ("cHJveHk6cGFzcw==",)),
+        ("Authorization: Bearer abcdefghijklmnop", ("abcdefghijklmnop",)),
+        ("Authorization: Token tok_1234567890", ("tok_1234567890",)),
+        (
+            'Authorization: Digest username="alice", realm="pkg", nonce="n1234", response="deadbeef"',
+            ("alice", "n1234", "deadbeef"),
+        ),
+        ('{"Authorization": "Basic dXNlcjpwYXNzd29yZA=="}', ("dXNlcjpwYXNzd29yZA==",)),
+        ("{'Proxy-Authorization': 'Basic cHJveHk6cGFzcw=='}", ("cHJveHk6cGFzcw==",)),
+        ('{"Authorization": "Token tok_1234567890"}', ("tok_1234567890",)),
+        ('{\\"Authorization\\": \\"Basic dXNlcjpwYXNzd29yZA==\\"}', ("dXNlcjpwYXNzd29yZA==",)),
+        ('Authorization: "Basic dXNlcjpwYXNzd29yZA=="', ("dXNlcjpwYXNzd29yZA==",)),
+        ('Authorization: Bearer "abcdefghijklmnop"', ("abcdefghijklmnop",)),
+        ('Bearer "quoted_bearer_1234"', ("quoted_bearer_1234",)),
+        ("Authorization: Negotiate YII_neg_secret", ("YII_neg_secret",)),
+        ("Authorization: NTLM TlRMTVNTUA_secret", ("TlRMTVNTUA_secret",)),
+        ('Authorization: OAuth oauth_token="oauth_secret"', ("oauth_secret",)),
+        ("Authorization: ApiKey my_apikey_secret", ("my_apikey_secret",)),
+        (
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIA12345/us-east-1, Signature=sig_secret",
+            ("AKIA12345", "sig_secret"),
+        ),
+        ("Proxy-Authorization: CustomScheme custom_secret", ("custom_secret",)),
+        ("Cookie: session=sess_secret; csrf=csrf_secret", ("sess_secret", "csrf_secret")),
+        ("Set-Cookie: sid=sid_secret; HttpOnly", ("sid_secret",)),
+        ('{"Cookie": "session=sess_secret"}', ("sess_secret",)),
     ],
 )
-def test_redact_masks_authorization_headers(text: str) -> None:
-    masked = core._redact(text)
+def test_redact_masks_authorization_headers(text: str, leaked: tuple[str, ...]) -> None:
+    outcome = core._outcome("provision_failed", BootstrapSpec(app="example-mcp"), detail=text)
+    masked = outcome.payload["detail"]
     assert "***" in masked
-    for secret in (
-        "dXNlcjpwYXNzd29yZA==",
-        "cHJveHk6cGFzcw==",
-        "abcdefghijklmnop",
-        "tok_1234567890",
-    ):
+    for secret in leaked:
         assert secret not in masked
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("text", "leaked"),
     [
-        "AWS_SECRET_ACCESS_KEY=abc123secret",
-        "MY_API_KEY: abcdef123456",
-        "db_password='hunter2'",
-        "private_key=keymaterial",
+        ("AWS_SECRET_ACCESS_KEY=abc123secret", ("abc123secret",)),
+        ("MY_API_KEY: abcdef123456", ("abcdef123456",)),
+        ("db_password='hunter2'", ("hunter2",)),
+        ("private_key=keymaterial", ("keymaterial",)),
+        ('{"accessToken": "tok_a", "refreshToken": "tok_r"}', ("tok_a", "tok_r")),
+        ('{"idToken": "tok_id", "authToken": "tok_auth"}', ("tok_id", "tok_auth")),
+        ('{"clientSecret": "sec_c", "secretKey": "sec_k"}', ("sec_c", "sec_k")),
+        (
+            "dbPassword=pw_camel myApiKey=key_camel csrftoken=csrf_v",
+            ("pw_camel", "key_camel", "csrf_v"),
+        ),
+        (
+            '{"tokens": ["t1", "t2"], "passwords": ["p1", "p2"], "secrets": ["s1"]}',
+            ("t1", "t2", "p1", "p2", "s1"),
+        ),
+        (
+            '{"body": "{\\"token\\": \\"secret value\\", \\"clientSecret\\": \\"s3cr3t\\"}"}',
+            ("secret value", "s3cr3t"),
+        ),
+        ('password="a\\"b_secret"', ("a\\", "b_secret")),
+        ('{\\"token\\": \\"a\\\\\\"b_secret\\"}', ("b_secret",)),
+        ("--token tok_space_secret --verbose", ("tok_space_secret",)),
+        ('--password "my secret pass" --verbose', ("my secret pass",)),
+        ("machine example.com login alice password netrc_secret", ("netrc_secret",)),
     ],
 )
-def test_redact_masks_credential_shaped_fields(text: str) -> None:
-    masked = core._redact(text)
-    for secret in ("abc123secret", "abcdef123456", "hunter2", "keymaterial"):
+def test_redact_masks_credential_shaped_fields(text: str, leaked: tuple[str, ...]) -> None:
+    outcome = core._outcome("provision_failed", BootstrapSpec(app="example-mcp"), detail=text)
+    masked = outcome.payload["detail"]
+    assert "***" in masked
+    for secret in leaked:
         assert secret not in masked
+
+
+def test_outcome_redacts_multiword_and_split_command_secrets() -> None:
+    outcome = core._outcome(
+        "provision_failed",
+        BootstrapSpec(app="example-mcp"),
+        steps=[
+            {
+                "command": [
+                    "uv",
+                    "pip",
+                    "install",
+                    "-Cpassword=my secret value",
+                    "--config-settings=clientSecret=top secret",
+                    "--token",
+                    "split secret token",
+                    "--index-url=https://token:urlsecret@example.com/simple",
+                ],
+                "returncode": 1,
+                "stderr": "failed",
+            }
+        ],
+    )
+    step = outcome.payload["steps"][0]
+    rendered = " ".join(step["command"])
+    for secret in ("my secret value", "top secret", "split secret token", "urlsecret"):
+        assert secret not in rendered
+    assert "-Cpassword=***" in step["command"]
+    assert "--config-settings=clientSecret=***" in step["command"]
+    assert step["command"][step["command"].index("--token") + 1] == "***"
+    assert "--index-url=https://***@example.com/simple" in step["command"]
 
 
 def test_core_never_uses_a_shell_or_the_curl_tip() -> None:

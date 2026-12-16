@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from ruamel.yaml import YAML
 from scripts import release_check
+from scripts.release_check import VersionPolicy
 
 ROOT = release_check.ROOT
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -22,8 +23,8 @@ requires_workflows = pytest.mark.skipif(
 )
 
 
-def _policy() -> tuple[str, tuple[int, int, int]]:
-    found = release_check._core_constants(CORE)
+def _policy() -> VersionPolicy:
+    found = VersionPolicy.from_core(CORE)
     assert found is not None
     return found
 
@@ -50,45 +51,46 @@ def _setup_python(document: dict[str, Any], job: str) -> dict[str, Any]:
 def test_metadata_floor_is_a_minor_line() -> None:
     """AC-boot-ver-1"""
 
-    pin, required = _policy()
+    policy = _policy()
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    floor = release_check._metadata_requires_python(required)
-    assert required[2] == 0
-    assert project["requires-python"] == floor
-    assert re.fullmatch(rf">={required[0]}\.\d+", project["requires-python"])
+    assert policy.required[2] == 0
+    assert project["requires-python"] == policy.requires_python
+    assert re.fullmatch(rf">={policy.required[0]}\.\d+", project["requires-python"])
     committed = (ROOT / ".python-version").read_text(encoding="utf-8").strip()
-    assert committed == release_check._pin_line(pin)
-    assert pin.startswith(committed + ".")
+    assert committed == policy.pin_line
+    assert policy.pin == committed or policy.pin.startswith(committed + ".")
 
 
 def test_committed_python_version_names_the_line() -> None:
-    pin, _required = _policy()
+    policy = _policy()
     committed = (ROOT / ".python-version").read_text(encoding="utf-8").strip()
-    assert committed == release_check._pin_line(pin)
+    assert committed == policy.pin_line == policy.pin == "3.15"
+    assert re.fullmatch(r"3\.\d+", policy.pin)
 
 
 @requires_workflows
 def test_ci_matrix_uses_minor_lines() -> None:
     """AC-boot-ver-2"""
 
-    pin, required = _policy()
-    expected = release_check._ci_lines(required, pin)
-    assert expected[0] == f"{required[0]}.{required[1]}"
-    assert expected[-1] == release_check._pin_line(pin)
+    policy = _policy()
+    expected = policy.ci_lines
+    assert expected[0] == policy.floor_line
+    assert expected[-1] == policy.pin_line
     assert expected == [
-        f"{required[0]}.{minor}"
-        for minor in range(required[1], int(release_check._pin_line(pin).split(".")[1]) + 1)
+        f"{policy.required[0]}.{minor}"
+        for minor in range(policy.required[1], int(policy.pin_line.split(".")[1]) + 1)
     ]
     ci = _load("ci.yml")
     matrix = ci["jobs"]["test"]["strategy"]["matrix"]["python-version"]
     assert list(matrix) == expected
-    assert all(re.fullmatch(rf"{required[0]}\.\d+", version) for version in matrix)
+    assert all(re.fullmatch(rf"{policy.required[0]}\.\d+", version) for version in matrix)
 
-    moved_minor = int(release_check._pin_line(pin).split(".")[1]) + 1
-    moved = f"{required[0]}.{moved_minor}.0"
-    moved_lines = release_check._ci_lines(required, moved)
-    assert moved_lines[:-1] == expected
-    assert moved_lines[-1] == f"{required[0]}.{moved_minor}"
+    moved_minor = int(policy.pin_line.split(".")[1]) + 1
+    moved_policy = VersionPolicy(
+        pin=f"{policy.required[0]}.{moved_minor}.0", required=policy.required
+    )
+    assert moved_policy.ci_lines[:-1] == expected
+    assert moved_policy.ci_lines[-1] == f"{policy.required[0]}.{moved_minor}"
 
 
 @requires_workflows
@@ -104,55 +106,62 @@ def test_test_jobs_track_the_latest_patch_and_record_it() -> None:
 def test_smoke_and_example_jobs_follow_the_floor() -> None:
     """AC-boot-ver-3"""
 
-    _pin, required = _policy()
-    floor = f"{required[0]}.{required[1]}"
+    policy = _policy()
     ci = _load("ci.yml")
     for job in ("py312-smoke", "example"):
         setup = _setup_python(ci, job)
-        assert setup["with"]["python-version"] == floor
+        assert setup["with"]["python-version"] == policy.floor_line
 
 
 @requires_workflows
 def test_macos_uses_a_line_and_records_the_patch() -> None:
-    pin, _required = _policy()
+    policy = _policy()
     macos = _load("macos.yml")
     setup = _setup_python(macos, "test")
-    assert setup["with"]["python-version"] == release_check._pin_line(pin)
+    assert setup["with"]["python-version"] == policy.pin_line
     assert str(setup["with"].get("check-latest")) == "true"
     assert any("python -VV" in str(step.get("run", "")) for step in _steps(macos, "test"))
 
 
 @requires_workflows
 def test_build_and_release_jobs_keep_exact_pins() -> None:
-    pin, _required = _policy()
+    policy = _policy()
+    line = policy.pin_line
     ci = _load("ci.yml")
+    exact_pins: set[str] = set()
     for job in ("package", "sdist-suite"):
         setup = _setup_python(ci, job)
-        assert setup["with"]["python-version"] == pin
+        version = str(setup["with"]["python-version"])
+        assert re.fullmatch(rf"{re.escape(line)}\.\d+", version)
         assert "check-latest" not in setup["with"]
+        exact_pins.add(version)
 
     for workflow in ("prepare-release.yml", "publish.yml", "release-gate.yml"):
         document = _load(workflow)
         job = next(iter(document["jobs"]))
         setup = _setup_python(document, job)
-        assert setup["with"]["python-version"] == pin
+        version = str(setup["with"]["python-version"])
+        assert re.fullmatch(rf"{re.escape(line)}\.\d+", version)
+        assert "check-latest" not in setup["with"]
+        exact_pins.add(version)
+
+    assert len(exact_pins) == 1
 
 
 @requires_workflows
 def test_workflow_files_keep_their_python_strings() -> None:
     """AC-boot-ver-4"""
 
-    pin, required = _policy()
-    floor = f"{required[0]}.{required[1]}"
-    line = release_check._pin_line(pin)
+    policy = _policy()
     checker = Path(release_check.__file__).read_text(encoding="utf-8")
     assert ".github" not in checker
-    quoted = (f'"{floor}"', f'"{line}"', f'"{pin}"')
     for path in sorted(WORKFLOWS.glob("*.yml")):
         text = path.read_text(encoding="utf-8")
         assert "core.py" not in text
         if "python-version:" in text:
-            assert any(snippet in text for snippet in quoted)
+            assert f'"{policy.floor_line}"' in text or re.search(
+                rf'"{re.escape(policy.pin_line)}(?:\.\d+)?"', text
+            )
 
 
 def test_checker_runs_without_workflow_files(tmp_path: Path) -> None:
@@ -182,9 +191,7 @@ def test_checker_runs_without_workflow_files(tmp_path: Path) -> None:
 def test_version_reading_lives_in_the_release_checker() -> None:
     """AC-boot-ver-7"""
 
-    assert release_check._core_constants.__module__ == "scripts.release_check"
-    assert release_check._ci_lines.__module__ == "scripts.release_check"
-    assert release_check._metadata_requires_python.__module__ == "scripts.release_check"
+    assert VersionPolicy.__module__ == "scripts.release_check"
     names = {path.name for path in (ROOT / "scripts").glob("*.py")}
     assert "release_check.py" in names
     assert "version_policy.py" not in names
@@ -216,7 +223,7 @@ def test_import_helper_stays_in_the_one_core_file() -> None:
     source = core_path.read_text(encoding="utf-8")
     tree = ast.parse(source)
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-    assert {"_installed", "bootstrap", "provision"} <= set(functions)
+    assert {"bootstrap", "provision"} <= set(functions)
 
     def calls(name: str) -> set[str]:
         found: set[str] = set()
@@ -225,9 +232,5 @@ def test_import_helper_stays_in_the_one_core_file() -> None:
                 found.add(node.func.id)
         return found
 
-    assert "_installed" in calls("bootstrap")
-    assert "_needs_install" in calls("bootstrap")
-    assert "provision" in calls("bootstrap")
-    assert "_installed" in calls("provision")
-    assert "_failed" in calls("provision")
     assert "bootstrap" not in calls("provision")
+    assert "bootstrap" not in calls("_provision_outcome")

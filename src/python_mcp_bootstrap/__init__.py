@@ -9,7 +9,11 @@ from .core import (
     PYTHON_DIR,
     REPAIR_CARD,
     REQUIRED,
+    UV_BIN_DIR,
     UV_INSTALL,
+    UV_MIN_FOR_PIN,
+    UV_SHA256,
+    UV_VERSION,
     VENV_DIR,
     BootstrapSpec,
     Exec,
@@ -28,7 +32,7 @@ from .core import (
     version_tuple,
 )
 
-__version__ = "0.2.1"
+__version__ = "0.4.0"
 
 __all__ = [
     "CARD",
@@ -37,7 +41,11 @@ __all__ = [
     "PYTHON_DIR",
     "REPAIR_CARD",
     "REQUIRED",
+    "UV_BIN_DIR",
     "UV_INSTALL",
+    "UV_MIN_FOR_PIN",
+    "UV_SHA256",
+    "UV_VERSION",
     "VENV_DIR",
     "BootstrapSpec",
     "Exec",

@@ -2,9 +2,10 @@
 
 ## Setup
 
-The development toolchain follows the 3.15 line (`.python-version`). Build and
-release jobs pin Python 3.15.2; the package floor is 3.12 and product
-provisioning pins 3.15.2. See [docs/version-policy.md](docs/version-policy.md).
+The development toolchain and product provisioning follow the `3.15` minor line
+(`.python-version` and `core.PIN`), while the package floor is `3.12` and build
+and release jobs pin `3.15.2` for reproducible artifacts. See
+[docs/version-policy.md](docs/version-policy.md).
 
 ```bash
 python3 -m venv .venv
@@ -14,13 +15,23 @@ python -m pip install -e '.[dev]'
 
 ## Checks
 
-Run all four before proposing a change:
+Run the canonical local check script before proposing a change (it runs Ruff
+format, Ruff lint, strict mypy, pytest with the 90% coverage floor,
+`scripts/release_check.py --allow-dirty`, and the vendoring smoke check in an
+isolated temporary directory):
 
 ```bash
-python -m pytest --cov --cov-fail-under=90
-python -m ruff format --check
-python -m ruff check
-python -m mypy
+python scripts/check.py
+```
+
+Pass `--fast` for format + lint + mypy only, or `--clean` to require a clean
+working tree in `release_check.py`.
+
+To catch formatting, lint, and typing errors automatically on commit, install
+the hooks configured in `.pre-commit-config.yaml`:
+
+```bash
+pre-commit install
 ```
 
 Build the distribution as a final packaging check:
@@ -29,27 +40,21 @@ Build the distribution as a final packaging check:
 python -m build
 ```
 
-Exercise the vendored consumer path as CI does:
-
-```bash
-python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py
-python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py --check
-```
-
 ## CI status
 
 `main` is protected. The wheel/release gate, the Python 3.12 import job, the
-vendored example run, and the CodeQL analysis jobs (`Analyze (python)`,
+Windows Python 3.12 test cell (`test (windows-latest, 3.12)`), the vendored
+example run, and the CodeQL analysis jobs (`Analyze (python)`,
 `Analyze (actions)`) are required status checks before a pull request merges,
 and force-pushes and branch deletions are blocked.
 
-The 3.12–3.15 matrix runs alongside those required jobs, but it is not a
-required check, so read the run rather than the badge: a queued Windows cell is
-not green. macOS runs on `main`, tags and a weekly schedule, not on pull
-requests. An extracted-sdist suite (job `sdist-suite`) runs on every pull
-request and verifies that the sdist's bundled tests pass, but it is not a
-required branch-protection check; read that run too. A green tag run is the
-strongest evidence for a release.
+The remaining 3.12–3.15 matrix cells run alongside those required jobs, so read
+the run rather than the badge: a queued Windows cell is not green. macOS runs
+on `main`, tags and a weekly schedule, not on pull requests. An
+extracted-sdist suite (job `sdist-suite`) runs on every pull request and
+verifies that the sdist's bundled tests pass, but it is not a required
+branch-protection check; read that run too. A green tag run is the strongest
+evidence for a release.
 
 ## Tests for new functionality
 
@@ -60,8 +65,10 @@ the build; a change that fixes a bug should include a regression test.
 ## Rules
 
 - `src/python_mcp_bootstrap/core.py` stays stdlib-only.
-- `core.py` must remain importable and runnable on Python 3.12, the floor; CI
-  runs the suite on the 3.12–3.15 lines.
+- `core.py` must remain importable and runnable on Python 3.9+ so it can
+  detect older interpreters and provision the pinned Python (`3.15` by default)
+  via `--install-python`; CI runs the suite on the 3.12–3.15 lines and
+  smoke-tests the vendored core on Python 3.9.
 - Never import `mcp` from the bootstrap path.
 - Never add an install, download, or provisioning subprocess before explicit
   consent. Version probes and the isolated import check may run before consent.
