@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.4.1 — 2026-12-17
+
+Packaged wheel vendoring, starter-context propagation with OS-aware `next` commands, `install_args` and musl/symlink hardening, and internal deepening of the vendoring, release-check, and bootstrap core seams.
+
+### Added
+
+- **Packaged vendoring CLI (`python -m python_mcp_bootstrap.vendor`):**
+  Packaged the vendoring tool inside `src/python_mcp_bootstrap/vendor.py` so
+  consumers can run it directly from an installed wheel or `uvx` without a Git
+  checkout, stamped `_build_meta.json` into built wheels via `hatch_build.py`,
+  and kept `scripts/vendor.py` as a checkout shim (#59).
+- **Starter context and OS-aware `next` commands:** Propagated starter context
+  via `MCP_BOOTSTRAP_STARTER` (`sh` / `ps1`, strictly allowlisted and verified
+  against an existing root starter file) across `bootstrap.sh`,
+  `bootstrap.ps1`, and `core.py` so consent and repair `next` commands match
+  the active starter or host OS without interpolating untrusted values (#61).
+
+### Fixed
+
+- **Security & edge-case hardening in `core.py` and `bootstrap.sh`:**
+  Hardened `install_args` validation against attached short-flag values,
+  two-token `-C KEY=VALUE` / `--config-setting` / `--config-settings-package`
+  forms, PEP 508 `@` targets, and VCS `+file:` URLs; added musl/non-glibc
+  Linux fallback to `needs_uv` instead of downloading a glibc `uv` binary;
+  handled dangling-symlink `.venv` move-aside safely; and normalized only the
+  parent path on handoff re-entry (#60).
+
+### Changed
+
+- **Release-check starter sync & unified vendoring plan:** Relocated Starter
+  Script sync verification (`check_uv_manifest_sync`) out of the shipped
+  `vendor.py` wheel into `scripts/release_check.py` using one shared `core.py`
+  AST reader and release-gate enforcement, and deepened `SourceSnapshot` around
+  a unified vendoring plan (`VendoredFile`, `VendorPlan`,
+  `SourceSnapshot.plan()`) with consistent 40-character hexadecimal commit SHA
+  validation (#62).
+- **Bootstrap core deepening:** Consolidated `uv` resolution and cached version
+  probing in `core.py` (`_UvResolver`, `_ResolvedUv`, and shared
+  `_read_capped_stream`), completed the typed `_Host.probe_and_verify` seam
+  with a single `-I -P` command builder and pure `_platform_key_for`
+  classification, and extracted pure `_parse_args` alongside a consolidated
+  `_Handoff` state machine (#63).
+
 ## 0.4.0 — 2026-12-16
 
 Zero-Python and zero-`uv` bootstrap support with Python-free starter scripts (`bootstrap.sh`, `bootstrap.ps1`), SHA-256-verified project-local `uv` provisioning, three-file vendoring, and full contract/threat-model alignment while preserving all v0.3.4 contracts and exit codes.
