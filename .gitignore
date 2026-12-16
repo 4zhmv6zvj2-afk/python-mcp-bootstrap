@@ -23,6 +23,7 @@ htmlcov/
 
 # Bootstrap-local artifacts
 pypi-dist/
+.uv-bin/
 .uv-cache/
 .uv-python/
 UV-CACHE/
@@ -31,6 +32,8 @@ UV-PYTHON/
 # Example app first-run artifacts
 /examples/.python-version
 /examples/_vendor/
+/examples/bootstrap.sh
+/examples/bootstrap.ps1
 
 # Secrets and local env
 .env

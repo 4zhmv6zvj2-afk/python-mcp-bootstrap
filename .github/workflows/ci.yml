@@ -158,9 +158,16 @@ jobs:
       - name: Show uv version
         run: uv --version
       - name: Vendor the core into the example
-        run: python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py
+        run: python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py --starters-dir .
       - name: Check the vendored copy
-        run: python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py --check
+        run: python scripts/vendor.py --target examples --dest _vendor/python_mcp_bootstrap.py --starters-dir . --check
       - name: Run the first-run example
         working-directory: examples
-        run: python first_run.py --install-python
+        run: |
+          set +e
+          ./bootstrap.sh
+          rc=$?
+          set -e
+          test "$rc" -eq 3
+          ./bootstrap.sh --install-python
+          ./bootstrap.sh --hello

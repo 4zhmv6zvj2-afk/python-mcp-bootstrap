@@ -18,7 +18,7 @@ except ModuleNotFoundError as exc:
     print(
         "example-mcp: the vendored core is missing. From the repository root, run:\n"
         "  python scripts/vendor.py --target examples "
-        "--dest _vendor/python_mcp_bootstrap.py",
+        "--dest _vendor/python_mcp_bootstrap.py --starters-dir .",
         file=sys.stderr,
     )
     raise SystemExit(2) from exc

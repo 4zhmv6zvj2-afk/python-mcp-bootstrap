@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Vendor the bootstrap core into a consumer tree.
-
-Compatibility shim delegating to ``python_mcp_bootstrap.vendor`` from this
-repository checkout.
-"""
+"""Compatibility shim delegating to ``python_mcp_bootstrap.vendor`` from this checkout."""
 
 from __future__ import annotations
 
@@ -31,14 +27,10 @@ from python_mcp_bootstrap.vendor import (  # noqa: E402
 
 
 def package_version(root: Path = ROOT) -> str:
-    """Read the package version without importing the package."""
-
     return _pkg_vendor.package_version(root)
 
 
 def git_commit(root: Path = ROOT) -> str:
-    """Return the current commit, or ``unknown`` outside a Git checkout."""
-
     return _pkg_vendor.git_commit(root)
 
 
@@ -53,8 +45,6 @@ def vendor(
     with_starters: bool = False,
     starters_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Copy the core (and optionally starter scripts) to ``target`` and write ``VENDOR.json``."""
-
     return _pkg_vendor.vendor(
         target,
         dest,
@@ -68,8 +58,6 @@ def vendor(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the vendoring CLI against this repository checkout."""
-
     return _pkg_vendor.main(argv, source_root=ROOT)
 
 
@@ -89,7 +77,6 @@ __all__ = [
     "sha256",
     "vendor",
 ]
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

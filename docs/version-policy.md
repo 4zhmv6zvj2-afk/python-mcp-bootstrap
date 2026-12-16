@@ -27,7 +27,8 @@ patch numbers in `PIN` or `.python-version`.
 ## Vendoring
 
 Consumers vendor `python-mcp-bootstrap` `core.py` with `VENDOR.json` (`name`,
-`version`, `tag`, `commit`, `source`, `file`, `sha256`). No local patches.
+`version`, `tag`, `commit`, `source`, `file`, `sha256`, plus a `"files"` map
+when starter scripts are included). No local patches.
 Update via the bootstrap's `scripts/vendor.py` at a released tag. The
 vendored `core.py` targets Python 3.12+ (`REQUIRED`) with standard library only,
 while Stage 1 starter scripts (`bootstrap.sh`, `bootstrap.ps1`) handle

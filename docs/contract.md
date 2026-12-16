@@ -21,8 +21,12 @@ arguments plus a `BootstrapSpec`:
 | `build_requirements` | Optional project-relative, hash-pinned PEP 517 build requirement files. Validated for existence before provisioning, installed with `uv pip install --require-hashes -r <file>` before runtime `requirements`, and causes the project install to run with `--no-build-isolation` and `--no-deps` | `()` |
 | `verify_import` | Module imported, in isolated mode, to verify the install; must be dotted identifiers and must not contain Python keywords | `None` |
 | `card` | Consent text returned when a download would be needed; must be non-empty, and the default names `spec.pin` | built-in card |
+| `venv_dir` | Project-local virtual environment directory relative to `root`; validated to stay inside the project | `".venv"` |
+| `python_dir` | Project-local directory for `uv`-managed Python installs; validated to stay inside the project | `".uv-python"` |
+| `pin_file` | Project-local Python version pin file written when provisioning installs the pinned Python; validated to stay inside the project | `".python-version"` |
+| `uv_install` | Human-readable installation guidance returned in `tip` when `uv` is missing (`needs_uv`); never executed | `UV_INSTALL` |
 | `repair_card` | Consent text returned when an existing venv needs the app/MCP reinstalled | built-in repair card |
-| `uv_bin_dir` | Project-local directory checked by `find_uv()` for `uv`; validated to stay inside the project | `.uv-bin` |
+| `uv_bin_dir` | Project-local directory checked by `find_uv()` for `uv`; validated to stay inside the project | `".uv-bin"` |
 
 Bootstrap flags are reserved and removed before the application sees its
 arguments:
@@ -46,7 +50,10 @@ strings are parser-only for probes and are rejected as pins.
 
 1. `--python PATH`, after probing it and, when `verify_import` is configured,
    importing the module under it. An explicit interpreter is never silently
-   replaced: a failure is reported as `verify_import_failed` (exit `5`).
+   replaced: if it is missing, unreadable, or below the floor, `bootstrap()`
+   returns `python_too_old` (exit `3`, `override: true`); if it meets the floor
+   but cannot import `verify_import`, `bootstrap()` returns
+   `verify_import_failed` (exit `5`, `override: true`).
 2. The currently running interpreter, when it meets the floor and, when
    `verify_import` is configured, can import the module. A good-enough
    interpreter that cannot import the app is treated as unusable for this

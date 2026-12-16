@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Check release invariants before tagging or publishing.
-
-The check is offline and read-only.  It verifies the dynamic version
-configuration, metadata, Starter Script sync with ``core.py``, the changelog,
-release notes, Python compatibility, tag/version and annotated-tag agreement
-when ``--tag`` is given, GitHub release assets when ``gh`` is available, the
-checksum of a ``--dist`` directory when one is given, and tracked-file hygiene.
-"""
+"""Check release invariants before tagging or publishing (offline and read-only)."""
 
 from __future__ import annotations
 
@@ -20,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,77 +21,43 @@ from typing import Any, Protocol
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_PATTERNS = ("/Volumes/", "/Users/", "gho_", "github_pat_")
-_CORE_CONSTANT_NAMES = frozenset(
-    {
-        "PIN",
-        "REQUIRED",
-        "UV_MIN_FOR_PIN",
-        "_SH_NEXT_COMMAND",
-        "_PS1_NEXT_COMMAND",
-    }
-)
-_REQUIRED_CORE_SYNC_KEYS = (
-    "PIN",
-    "REQUIRED",
-    "UV_MIN_FOR_PIN",
-    "_SH_NEXT_COMMAND",
-    "_PS1_NEXT_COMMAND",
-)
-_SH_PLATFORMS = {
+_SYNC_KEYS = ("PIN", "REQUIRED", "UV_MIN_FOR_PIN", "_SH_NEXT_COMMAND", "_PS1_NEXT_COMMAND")
+_SH_PLATS = {
     "darwin-arm64": "DARWIN_ARM64",
     "darwin-x86_64": "DARWIN_X86_64",
     "linux-x86_64": "LINUX_X86_64",
     "linux-aarch64": "LINUX_AARCH64",
 }
-_PS1_PLATFORMS = ("windows-x86_64", "windows-arm64")
+_PS1_PLATS = ("windows-x86_64", "windows-arm64")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
-def _as_version_tuple(value: object) -> tuple[int, int, int] | None:
-    if (
-        isinstance(value, tuple)
-        and len(value) == 3
-        and all(isinstance(part, int) and not isinstance(part, bool) for part in value)
-    ):
-        return (value[0], value[1], value[2])
+def _ver3(v: object) -> tuple[int, int, int] | None:
+    if isinstance(v, tuple) and len(v) == 3 and all(type(p) is int for p in v):
+        return (v[0], v[1], v[2])
     return None
 
 
-@dataclass(frozen=True, slots=True)
-class _CoreConstants:
-    """Single-source AST reader for top-level literal constants in ``core.py``."""
-
-    source: str
-    values: dict[str, Any]
-
-    @classmethod
-    def load(cls, core_path: Path) -> _CoreConstants | None:
-        try:
-            source = core_path.read_text(encoding="utf-8")
-            tree = ast.parse(source, filename=str(core_path))
-        except (OSError, SyntaxError):
-            return None
-
-        values: dict[str, Any] = {}
-        for node in tree.body:
-            name: str | None = None
-            value_node: ast.expr | None = None
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-            ):
-                name = node.targets[0].id
-                value_node = node.value
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                name = node.target.id
-                value_node = node.value
-            if name not in _CORE_CONSTANT_NAMES or value_node is None:
-                continue
+def _read_core(core_path: Path) -> tuple[str, dict[str, Any]] | None:
+    try:
+        src = core_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(core_path))
+    except (OSError, SyntaxError):
+        return None
+    vals: dict[str, Any] = {}
+    for node in tree.body:
+        tgt = (
+            node.targets[0]
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
+            else (node.target if isinstance(node, ast.AnnAssign) else None)
+        )
+        val = getattr(node, "value", None)
+        if isinstance(tgt, ast.Name) and tgt.id in _SYNC_KEYS and val is not None:
             try:
-                values[name] = ast.literal_eval(value_node)
+                vals[tgt.id] = ast.literal_eval(val)
             except (ValueError, SyntaxError):
                 continue
-        return cls(source=source, values=values)
+    return src, vals
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,67 +70,46 @@ class VersionPolicy:
     syntax_error: str | None = None
 
     @classmethod
-    def _from_constants(cls, core_path: Path, parsed: _CoreConstants) -> VersionPolicy | None:
-        pin = parsed.values.get("PIN")
-        required = _as_version_tuple(parsed.values.get("REQUIRED"))
-        if not isinstance(pin, str) or required is None:
+    def _from_parsed(cls, path: Path, src: str, vals: dict[str, Any]) -> VersionPolicy | None:
+        pin, req = vals.get("PIN"), _ver3(vals.get("REQUIRED"))
+        if not isinstance(pin, str) or req is None:
             return None
-
-        feature = (required[0], required[1])
-        syntax_error: str | None = None
+        feat, err = (req[0], req[1]), None
         try:
-            ast.parse(parsed.source, filename=str(core_path), feature_version=feature)
+            ast.parse(src, filename=str(path), feature_version=feat)
         except SyntaxError as exc:
-            syntax_error = f"core.py is not Python {feature[0]}.{feature[1]} syntax: {exc}"
-
-        return cls(pin=pin, required=required, source=parsed.source, syntax_error=syntax_error)
+            err = f"core.py is not Python {feat[0]}.{feat[1]} syntax: {exc}"
+        return cls(pin=pin, required=req, source=src, syntax_error=err)
 
     @classmethod
     def from_core(cls, core_path: Path) -> VersionPolicy | None:
-        """Read ``PIN``, ``REQUIRED``, and floor syntax compatibility once."""
-
-        parsed = _CoreConstants.load(core_path)
-        if parsed is None:
-            return None
-        return cls._from_constants(core_path, parsed)
+        p = _read_core(core_path)
+        return cls._from_parsed(core_path, *p) if p is not None else None
 
     @property
     def floor_line(self) -> str:
-        """Minor line of the package floor (``major.minor``)."""
-
         return f"{self.required[0]}.{self.required[1]}"
 
     @property
     def requires_python(self) -> str:
-        """Metadata floor (``>=major.minor``); the patch component is excluded."""
-
         return f">={self.floor_line}"
 
     @property
     def pin_line(self) -> str:
-        """Minor line of the product provisioning pin (``major.minor``)."""
-
         return ".".join(self.pin.split(".")[:2])
 
     @property
     def ci_lines(self) -> list[str]:
-        """Continuous minor run from the floor through the pin's minor."""
-
-        major, floor_minor, _patch = self.required
-        pin_minor = int(self.pin_line.split(".")[1])
-        return [f"{major}.{minor}" for minor in range(floor_minor, pin_minor + 1)]
+        maj, fmin, _ = self.required
+        return [f"{maj}.{m}" for m in range(fmin, int(self.pin_line.split(".")[1]) + 1)]
 
     @property
     def imports_mcp(self) -> bool:
         return "import mcp" in self.source or "from mcp" in self.source
 
     def floor_errors(self) -> list[str]:
-        if self.required[2] != 0:
-            return [
-                f"package floor {self.required[0]}.{self.required[1]}.{self.required[2]} "
-                "must use patch 0"
-            ]
-        return []
+        r = self.required
+        return [f"package floor {r[0]}.{r[1]}.{r[2]} must use patch 0"] if r[2] else []
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,7 +124,6 @@ class ReleaseStore(Protocol):
     """Seam for querying and fetching release assets for a tag."""
 
     def list_assets(self, root: Path, tag: str) -> ReleaseListing: ...
-
     def fetch_asset(self, root: Path, tag: str, name: str) -> bytes | None: ...
 
 
@@ -201,12 +139,6 @@ class CheckResult:
         return not self.failures
 
 
-def _supported_minor_line(version: str) -> str:
-    """Return the ``major.minor.x`` supported line for ``version``."""
-
-    return ".".join(version.split(".")[:2]) + ".x"
-
-
 def package_version(root: Path = ROOT) -> str:
     init = root / "src" / "python_mcp_bootstrap" / "__init__.py"
     for line in init.read_text(encoding="utf-8").splitlines():
@@ -217,447 +149,258 @@ def package_version(root: Path = ROOT) -> str:
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", str(root), *args],
-        capture_output=True,
-        text=True,
-        check=False,
+        ["git", "-C", str(root), *args], capture_output=True, text=True, check=False
     )
 
 
-def _tracked_text(root: Path) -> dict[str, str]:
-    listed = _git(root, "ls-files")
-    if listed.returncode != 0:
-        return {}
-    files: dict[str, str] = {}
-    for name in listed.stdout.splitlines():
-        path = root / name
-        try:
-            files[name] = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-    return files
-
-
-def _check_annotated_tag(root: Path, tag: str) -> tuple[str | None, str | None]:
-    """Return ``(failure, skip)`` for ``tag``; skips when the tag is not fetched."""
-
-    result = _git(root, "cat-file", "-t", f"refs/tags/{tag}")
-    if result.returncode != 0:
-        return None, f"release check: tag {tag!r} is not present; skipping annotated-tag check"
-    if result.stdout.strip() != "tag":
-        return f"tag {tag!r} is not annotated", None
-    return None, None
-
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 class GhCliReleaseStore:
-    """Production ``ReleaseStore`` adapter backed by the ``gh`` CLI.
-
-    Drafts are included by the releases list endpoint, which is why this does
-    not use ``gh release view``: that command returns 404 for a draft.
-    """
+    """Production ``ReleaseStore`` adapter backed by the ``gh`` CLI."""
 
     def __init__(self) -> None:
         self._cache: dict[tuple[Path, str], tuple[str, str, dict[str, int]]] = {}
 
     @staticmethod
     def slug_from_remote(url: str) -> str | None:
-        """Extract ``owner/repo`` from a GitHub remote URL."""
-
-        match = re.search(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url.strip())
-        if match is None:
-            return None
-        return f"{match.group(1)}/{match.group(2)}"
+        m = re.search(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url.strip())
+        return f"{m.group(1)}/{m.group(2)}" if m else None
 
     @classmethod
     def repo_slug(cls, root: Path) -> str | None:
-        """Return ``owner/repo`` from ``GITHUB_REPOSITORY`` or the origin remote."""
-
-        from_env = os.environ.get("GITHUB_REPOSITORY", "").strip()
-        if re.fullmatch(r"[^/\s]+/[^/\s]+", from_env):
-            return from_env
+        env = os.environ.get("GITHUB_REPOSITORY", "").strip()
+        if re.fullmatch(r"[^/\s]+/[^/\s]+", env):
+            return env
         remote = _git(root, "remote", "get-url", "origin")
-        if remote.returncode != 0:
-            return None
-        return cls.slug_from_remote(remote.stdout)
+        return cls.slug_from_remote(remote.stdout) if remote.returncode == 0 else None
 
     @staticmethod
     def parse_release_pages(raw: str) -> list[dict[str, Any]]:
-        """Parse ``gh api --paginate`` output (concatenated JSON arrays)."""
-
         releases: list[dict[str, Any]] = []
-        decoder = json.JSONDecoder()
-        index = 0
-        while index < len(raw):
-            while index < len(raw) and raw[index] in " \t\r\n":
-                index += 1
-            if index >= len(raw):
-                break
-            page, index = decoder.raw_decode(raw, index)
+        dec, s = json.JSONDecoder(), raw.lstrip()
+        while s:
+            page, idx = dec.raw_decode(s)
             if isinstance(page, list):
-                releases.extend(item for item in page if isinstance(item, dict))
+                releases.extend(x for x in page if isinstance(x, dict))
+            s = s[idx:].lstrip()
         return releases
 
+    def _gh(
+        self, gh: str, root: Path, endpoint: str, *, accept_bin: bool = False
+    ) -> subprocess.CompletedProcess[Any]:
+        args = [
+            gh,
+            "api",
+            endpoint,
+            *(["-H", "Accept: application/octet-stream"] if accept_bin else ["--paginate"]),
+        ]
+        return subprocess.run(
+            args, cwd=str(root), capture_output=True, text=not accept_bin, check=False
+        )
+
     def list_assets(self, root: Path, tag: str) -> ReleaseListing:
-        gh = shutil.which("gh")
-        if gh is None:
-            return ReleaseListing(
-                names=None,
-                skip_reason="release check: gh not found; skipping GitHub release asset check",
-            )
-        slug = self.repo_slug(root)
-        if slug is None:
-            return ReleaseListing(
-                names=None,
-                skip_reason="release check: cannot determine the repository; skipping asset check",
-            )
-        result = subprocess.run(
-            [gh, "api", f"repos/{slug}/releases?per_page=100", "--paginate"],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode != 0:
-            return ReleaseListing(
-                names=None,
-                skip_reason=f"release check: release {tag!r} is not readable; skipping asset check",
-            )
-        for release in self.parse_release_pages(result.stdout):
-            if release.get("tag_name") != tag:
-                continue
-            assets = release.get("assets")
-            if not isinstance(assets, list):
-                mapping: dict[str, int] = {}
-            else:
-                mapping = {
-                    str(asset["name"]): int(asset["id"])
-                    for asset in assets
-                    if isinstance(asset, dict) and "name" in asset and "id" in asset
-                }
-            self._cache[(root, tag)] = (gh, slug, mapping)
-            return ReleaseListing(names=frozenset(mapping))
-        return ReleaseListing(
-            names=None,
-            skip_reason=f"release check: release {tag!r} is not readable; skipping asset check",
-        )
+        def skip(msg: str) -> ReleaseListing:
+            return ReleaseListing(None, f"release check: {msg}")
+
+        if (gh := shutil.which("gh")) is None:
+            return skip("gh not found; skipping GitHub release asset check")
+        if (slug := self.repo_slug(root)) is None:
+            return skip("cannot determine the repository; skipping asset check")
+        res = self._gh(gh, root, f"repos/{slug}/releases?per_page=100")
+        if res.returncode == 0:
+            for rel in self.parse_release_pages(res.stdout):
+                if rel.get("tag_name") == tag:
+                    assets = rel.get("assets")
+                    mapping = (
+                        {
+                            str(a["name"]): int(a["id"])
+                            for a in assets
+                            if isinstance(a, dict) and "name" in a and "id" in a
+                        }
+                        if isinstance(assets, list)
+                        else {}
+                    )
+                    self._cache[(root, tag)] = (gh, slug, mapping)
+                    return ReleaseListing(names=frozenset(mapping))
+        return skip(f"release {tag!r} is not readable; skipping asset check")
 
     def fetch_asset(self, root: Path, tag: str, name: str) -> bytes | None:
-        cached = self._cache.get((root, tag))
-        if cached is None:
+        if (cached := self._cache.get((root, tag))) is None or (aid := cached[2].get(name)) is None:
             return None
-        gh, slug, assets = cached
-        asset_id = assets.get(name)
-        if asset_id is None:
-            return None
-        result = subprocess.run(
-            [
-                gh,
-                "api",
-                f"repos/{slug}/releases/assets/{asset_id}",
-                "-H",
-                "Accept: application/octet-stream",
-            ],
-            cwd=str(root),
-            capture_output=True,
-            check=False,
-        )
-        if result.returncode != 0:
-            return None
-        return result.stdout
+        res = self._gh(cached[0], root, f"repos/{cached[1]}/releases/assets/{aid}", accept_bin=True)
+        return res.stdout if isinstance(res.stdout, bytes) and res.returncode == 0 else None
 
 
-def artifact_names(version: str) -> tuple[str, str]:
-    """Wheel and sdist filenames for ``version``."""
-
-    wheel = f"python_mcp_bootstrap-{version}-py3-none-any.whl"
-    sdist = f"python_mcp_bootstrap-{version}.tar.gz"
-    return wheel, sdist
+def artifact_names(ver: str) -> tuple[str, str]:
+    """Wheel and sdist filenames for ``ver``."""
+    return f"python_mcp_bootstrap-{ver}-py3-none-any.whl", f"python_mcp_bootstrap-{ver}.tar.gz"
 
 
-def required_asset_names(version: str) -> tuple[str, ...]:
-    """Asset names a release must carry. This check owns the list."""
-
-    wheel, sdist = artifact_names(version)
+def required_asset_names(ver: str) -> tuple[str, ...]:
+    """Asset names a release must carry."""
+    whl, sdist = artifact_names(ver)
     return (
-        wheel,
+        whl,
         sdist,
         "SHA256SUMS",
-        f"{wheel}.sigstore.json",
+        f"{whl}.sigstore.json",
         f"{sdist}.sigstore.json",
         "SHA256SUMS.sigstore.json",
         "provenance.intoto.jsonl",
     )
 
 
-def _verify_checksums(
-    sums_text: str,
-    digest_for: Callable[[str], str | None],
-    version: str,
-) -> list[str]:
-    """Verify SHA256SUMS names every artifact and matches its bytes."""
-
-    errors: list[str] = []
-    wheel, sdist = artifact_names(version)
-    listed: set[str] = set()
-    for line in sums_text.splitlines():
+def _verify_checksums(sums: str, digest_for: Callable[[str], str | None], ver: str) -> list[str]:
+    errors, listed, pfx = [], set(), "release asset check:"
+    for line in sums.splitlines():
         if not line.strip():
             continue
         parts = line.split()
         if len(parts) != 2:
-            errors.append(f"release asset check: malformed SHA256SUMS line {line!r}")
+            errors.append(f"{pfx} malformed SHA256SUMS line {line!r}")
             continue
-        digest, name = parts
-        name = name.removeprefix("./")
+        digest, name = parts[0], parts[1].removeprefix("./")
         listed.add(name)
-        actual = digest_for(name)
-        if actual is None:
-            errors.append(f"release asset check: SHA256SUMS names missing asset {name}")
+        if (actual := digest_for(name)) is None:
+            errors.append(f"{pfx} SHA256SUMS names missing asset {name}")
         elif actual != digest:
-            errors.append(f"release asset check: digest mismatch for {name}")
-    for name in (wheel, sdist):
-        if name not in listed:
-            errors.append(f"release asset check: SHA256SUMS does not list {name}")
+            errors.append(f"{pfx} digest mismatch for {name}")
+    errors.extend(
+        f"{pfx} SHA256SUMS does not list {n}" for n in artifact_names(ver) if n not in listed
+    )
     return errors
 
 
-def _dist_errors(dist: Path, version: str) -> list[str]:
-    """Checksum ``dist``. Missing files and digest mismatches are errors.
-
-    This path does not consult ``gh`` and does not skip.
-    """
-
+def _dist_errors(dist: Path, ver: str) -> list[str]:
     if not dist.is_dir():
         return [f"release asset check: dist directory {dist} is not a directory"]
-    wheel, sdist = artifact_names(version)
-    errors: list[str] = []
-    for name in (wheel, sdist, "SHA256SUMS"):
-        if not (dist / name).is_file():
-            errors.append(f"release asset check: dist is missing {name}")
-    if errors:
-        return errors
+    req = (*artifact_names(ver), "SHA256SUMS")
+    if missing := [
+        f"release asset check: dist is missing {n}" for n in req if not (dist / n).is_file()
+    ]:
+        return missing
 
-    def digest_from_dir(name: str) -> str | None:
-        artifact = dist / name
-        return _sha256_file(artifact) if artifact.is_file() else None
+    def dig(name: str) -> str | None:
+        if not (p := dist / name).is_file():
+            return None
+        with p.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
 
-    sums_text = (dist / "SHA256SUMS").read_text(encoding="utf-8")
-    return _verify_checksums(sums_text, digest_from_dir, version)
+    return _verify_checksums((dist / "SHA256SUMS").read_text(encoding="utf-8"), dig, ver)
 
 
 def _release_asset_check(
-    root: Path, tag: str, version: str, store: ReleaseStore
+    root: Path, tag: str, ver: str, store: ReleaseStore
 ) -> tuple[list[str], list[str]]:
-    """Verify release assets through ``store``, returning ``(failures, skips)``."""
-
     listing = store.list_assets(root, tag)
     if listing.names is None:
-        skips = [listing.skip_reason] if listing.skip_reason else []
-        return [], skips
-
-    wheel, sdist = artifact_names(version)
-    required = set(required_asset_names(version))
-    missing = [
-        f"release {tag!r} is missing asset {name}" for name in sorted(required - listing.names)
-    ]
-    if missing:
-        return missing, []
-
+        return [], ([listing.skip_reason] if listing.skip_reason else [])
+    if diff := sorted(set(required_asset_names(ver)) - listing.names):
+        return [f"release {tag!r} is missing asset {n}" for n in diff], []
     fetched: dict[str, bytes] = {}
-    for name in (wheel, sdist, "SHA256SUMS"):
-        payload = store.fetch_asset(root, tag, name)
-        if payload is None:
+    for name in (*artifact_names(ver), "SHA256SUMS"):
+        if (payload := store.fetch_asset(root, tag, name)) is None:
             return [f"release asset {name!r} could not be downloaded"], []
         fetched[name] = payload
-
-    def digest_from_fetched(name: str) -> str | None:
-        payload = fetched.get(name)
-        return _sha256_bytes(payload) if payload is not None else None
-
-    sums_text = fetched["SHA256SUMS"].decode("utf-8")
-    return _verify_checksums(sums_text, digest_from_fetched, version), []
-
-
-def _duplicate_heading_errors(text: str) -> list[str]:
-    """Report changelog versions that have more than one dated heading."""
-
-    headings = re.findall(r"^## (\d+\.\d+\.\d+) — \d{4}-\d{2}-\d{2}$", text, re.MULTILINE)
-    seen: set[str] = set()
-    duplicates: set[str] = set()
-    for version in headings:
-        if version in seen:
-            duplicates.add(version)
-        seen.add(version)
-    return [f"CHANGELOG has duplicate entries for {version}" for version in sorted(duplicates)]
-
-
-def _extract_shell_vars(sh_path: Path) -> dict[str, str]:
-    text = sh_path.read_text(encoding="utf-8")
-    found: dict[str, str] = {}
-    for line in text.splitlines():
-        stripped = line.strip()
-        match = re.match(r'^([A-Z0-9_]+)="([^"]*)"$', stripped)
-        if match:
-            found[match.group(1)] = match.group(2)
-        default_match = re.match(
-            r'^(PIN|REQUIRED)="\$\{MCP_BOOTSTRAP_[A-Z]+:-\$\{[A-Z]+:-([^}]+)\}\}"$',
-            stripped,
-        )
-        if default_match:
-            found[default_match.group(1)] = default_match.group(2)
-    next_match = re.search(r'"next"\s*:\s*"([^"]*)"', text)
-    if next_match:
-        found["NEXT_COMMAND"] = next_match.group(1)
-    return found
-
-
-def _extract_ps1_vars(ps1_path: Path) -> dict[str, Any]:
-    text = ps1_path.read_text(encoding="utf-8")
-    found: dict[str, Any] = {}
-    for name in ("UV_VERSION", "UV_MIN_FOR_PIN", "UV_DOWNLOAD_BASE"):
-        match = re.search(rf'^\${name}\s*=\s*"([^"]*)"', text, re.MULTILINE)
-        if match:
-            found[name] = match.group(1)
-    for key_var in ("PIN", "REQUIRED"):
-        match = re.search(
-            rf'^\${key_var}\s*=\s*Get-BootstrapDefault\s+"[^"]+"\s+"[^"]+"\s+"([^"]+)"',
-            text,
-            re.MULTILINE,
-        )
-        if match:
-            found[key_var] = match.group(1)
-    next_match = re.search(r'^\s*next\s*=\s*"([^"]*)"', text, re.MULTILINE)
-    if next_match:
-        found["NEXT_COMMAND"] = next_match.group(1)
-    sha_map: dict[str, tuple[str, str]] = {}
-    for match in re.finditer(
-        r'"(windows-[a-z0-9_]+)"\s*=\s*@\("([^"]+)",\s*"([0-9a-f]{64})"\)',
-        text,
-    ):
-        sha_map[match.group(1)] = (match.group(2), match.group(3))
-    found["UV_SHA256"] = sha_map
-    return found
+    return _verify_checksums(
+        fetched["SHA256SUMS"].decode("utf-8"),
+        lambda n: hashlib.sha256(fetched[n]).hexdigest() if n in fetched else None,
+        ver,
+    ), []
 
 
 def check_uv_manifest_sync(
-    root: Path = ROOT,
-    *,
-    _core: _CoreConstants | None = None,
+    root: Path = ROOT, *, _core: tuple[str, dict[str, Any]] | None = None
 ) -> list[str]:
     """Verify Starter Scripts agree with ``core.py`` and each other on defaults and manifests."""
-
-    pkg_dir = root / "src" / "python_mcp_bootstrap"
-    core_path = pkg_dir / "core.py"
-    sh_path = pkg_dir / "bootstrap.sh"
-    ps1_path = pkg_dir / "bootstrap.ps1"
-
-    errors: list[str] = []
-    for starter_path in (sh_path, ps1_path):
-        if not starter_path.is_file():
-            errors.append(f"missing starter script: {starter_path}")
-    parsed = _core if _core is not None else _CoreConstants.load(core_path)
+    pkg = root / "src" / "python_mcp_bootstrap"
+    core_p, sh_p, ps1_p = pkg / "core.py", pkg / "bootstrap.sh", pkg / "bootstrap.ps1"
+    errors = [f"missing starter script: {p}" for p in (sh_p, ps1_p) if not p.is_file()]
+    parsed = _core if _core is not None else _read_core(core_p)
     if parsed is None:
-        errors.append(f"cannot read constants from {core_path}")
-        return errors
+        return [*errors, f"cannot read constants from {core_p}"]
     if errors:
         return errors
 
-    core_vals = parsed.values
-    missing_keys = [key for key in _REQUIRED_CORE_SYNC_KEYS if key not in core_vals]
-    if missing_keys:
-        return [f"core.py is missing starter sync constants: {', '.join(missing_keys)}"]
-
-    req = _as_version_tuple(core_vals["REQUIRED"])
-    uv_min = _as_version_tuple(core_vals["UV_MIN_FOR_PIN"])
+    vals = parsed[1]
+    if missing := [k for k in _SYNC_KEYS if k not in vals]:
+        return [f"core.py is missing starter sync constants: {', '.join(missing)}"]
+    req, uv_min = _ver3(vals["REQUIRED"]), _ver3(vals["UV_MIN_FOR_PIN"])
     if req is None or uv_min is None:
         return ["core.py REQUIRED and UV_MIN_FOR_PIN must be 3-int version tuples"]
 
-    sh_vals = _extract_shell_vars(sh_path)
-    ps1_vals = _extract_ps1_vars(ps1_path)
-    core_floor = f"{req[0]}.{req[1]}" if req[2] == 0 else f"{req[0]}.{req[1]}.{req[2]}"
-    core_uv_min = f"{uv_min[0]}.{uv_min[1]}.{uv_min[2]}"
-
-    for label, vals in (("bootstrap.sh", sh_vals), ("bootstrap.ps1", ps1_vals)):
-        if vals.get("PIN") != core_vals["PIN"]:
-            errors.append(f"{label} PIN {vals.get('PIN')!r} != core {core_vals['PIN']!r}")
-        if vals.get("REQUIRED") != core_floor:
-            errors.append(f"{label} REQUIRED {vals.get('REQUIRED')!r} != core {core_floor!r}")
-        if vals.get("UV_MIN_FOR_PIN") != core_uv_min:
-            errors.append(
-                f"{label} UV_MIN_FOR_PIN {vals.get('UV_MIN_FOR_PIN')!r} != core {core_uv_min!r}"
-            )
-
-    if sh_vals.get("NEXT_COMMAND") != core_vals["_SH_NEXT_COMMAND"]:
-        errors.append(
-            f"bootstrap.sh next {sh_vals.get('NEXT_COMMAND')!r} "
-            f"!= core {core_vals['_SH_NEXT_COMMAND']!r}"
+    sh_t, ps1_t = sh_p.read_text(encoding="utf-8"), ps1_p.read_text(encoding="utf-8")
+    sh_v: dict[str, Any] = dict(re.findall(r'^([A-Z0-9_]+)="([^"]*)"$', sh_t, re.M))
+    sh_v.update(
+        re.findall(
+            r'^(PIN|REQUIRED)="\$\{MCP_BOOTSTRAP_[A-Z]+:-\$\{[A-Z]+:-([^}]+)\}\}"$', sh_t, re.M
         )
-    if ps1_vals.get("NEXT_COMMAND") != core_vals["_PS1_NEXT_COMMAND"]:
-        errors.append(
-            f"bootstrap.ps1 next {ps1_vals.get('NEXT_COMMAND')!r} "
-            f"!= core {core_vals['_PS1_NEXT_COMMAND']!r}"
+    )
+    sh_v["NEXT"] = m.group(1) if (m := re.search(r'"next"\s*:\s*"([^"]*)"', sh_t)) else None
+    ps1_v: dict[str, Any] = {
+        k: m.group(1)
+        for k in ("UV_VERSION", "UV_MIN_FOR_PIN", "UV_DOWNLOAD_BASE")
+        if (m := re.search(rf'^\${k}\s*=\s*"([^"]*)"', ps1_t, re.M))
+    }
+    ps1_v.update(
+        re.findall(
+            r'^\$(PIN|REQUIRED)\s*=\s*Get-BootstrapDefault\s+"[^"]+"\s+"[^"]+"\s+"([^"]+)"',
+            ps1_t,
+            re.M,
         )
+    )
+    ps1_v["NEXT"] = (
+        m.group(1) if (m := re.search(r'^\s*next\s*=\s*"([^"]*)"', ps1_t, re.M)) else None
+    )
+    ps1_sha = {
+        m.group(1): (m.group(2), m.group(3))
+        for m in re.finditer(
+            r'"(windows-[a-z0-9_]+)"\s*=\s*@\("([^"]+)",\s*"([0-9a-f]{64})"\)', ps1_t
+        )
+    }
 
-    for key in ("UV_VERSION", "UV_DOWNLOAD_BASE"):
-        sh_val = sh_vals.get(key)
-        ps1_val = ps1_vals.get(key)
-        if not sh_val:
-            errors.append(f"bootstrap.sh is missing {key}")
-        if not ps1_val:
-            errors.append(f"bootstrap.ps1 is missing {key}")
-        if sh_val and ps1_val and sh_val != ps1_val:
-            errors.append(f"bootstrap.sh {key} {sh_val!r} != bootstrap.ps1 {key} {ps1_val!r}")
-
-    for plat, suffix in _SH_PLATFORMS.items():
-        archive = sh_vals.get(f"UV_ARCHIVE_{suffix}")
-        digest = sh_vals.get(f"UV_SHA256_{suffix}")
-        if not archive or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-            errors.append(f"bootstrap.sh {plat} has missing archive or invalid SHA-256")
-
-    ps1_sha = ps1_vals.get("UV_SHA256")
-    ps1_sha_map: dict[str, Any] = ps1_sha if isinstance(ps1_sha, dict) else {}
-    for plat in _PS1_PLATFORMS:
-        entry = ps1_sha_map.get(plat)
-        if (
-            not isinstance(entry, tuple)
-            or len(entry) != 2
-            or not entry[0]
-            or not re.fullmatch(r"[0-9a-f]{64}", entry[1])
-        ):
-            errors.append(f"bootstrap.ps1 {plat} has missing archive or invalid SHA-256")
-
+    req_s = f"{req[0]}.{req[1]}" if req[2] == 0 else f"{req[0]}.{req[1]}.{req[2]}"
+    exp = {
+        "PIN": vals["PIN"],
+        "REQUIRED": req_s,
+        "UV_MIN_FOR_PIN": f"{uv_min[0]}.{uv_min[1]}.{uv_min[2]}",
+    }
+    for lbl, sv, nk in (
+        ("bootstrap.sh", sh_v, "_SH_NEXT_COMMAND"),
+        ("bootstrap.ps1", ps1_v, "_PS1_NEXT_COMMAND"),
+    ):
+        errors.extend(
+            f"{lbl} {k} {sv.get(k)!r} != core {w!r}" for k, w in exp.items() if sv.get(k) != w
+        )
+        if sv.get("NEXT") != vals[nk]:
+            errors.append(f"{lbl} next {sv.get('NEXT')!r} != core {vals[nk]!r}")
+    for k in ("UV_VERSION", "UV_DOWNLOAD_BASE"):
+        a, b = sh_v.get(k), ps1_v.get(k)
+        for lbl, val in (("bootstrap.sh", a), ("bootstrap.ps1", b)):
+            if not val:
+                errors.append(f"{lbl} is missing {k}")
+        if a and b and a != b:
+            errors.append(f"bootstrap.sh {k} {a!r} != bootstrap.ps1 {k} {b!r}")
+    sh_items = [
+        ("bootstrap.sh", p, sh_v.get(f"UV_ARCHIVE_{s}"), sh_v.get(f"UV_SHA256_{s}"))
+        for p, s in _SH_PLATS.items()
+    ]
+    ps_items = [("bootstrap.ps1", p, *ps1_sha.get(p, (None, None))) for p in _PS1_PLATS]
+    for lbl, plat, arc, sha in (*sh_items, *ps_items):
+        if not arc or not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
+            errors.append(f"{lbl} {plat} has missing archive or invalid SHA-256")
     return errors
 
 
-def _version_config_errors(project: object, tool: object) -> list[str]:
-    """Validate that the version is dynamic and sourced from the package init."""
-
-    errors: list[str] = []
-    project_map = project if isinstance(project, dict) else {}
-    dynamic = project_map.get("dynamic")
-    if not isinstance(dynamic, list) or "version" not in dynamic:
+def _version_config_errors(project: dict[str, object], tool: dict[str, object]) -> list[str]:
+    errors = []
+    if not isinstance(dyn := project.get("dynamic"), list) or "version" not in dyn:
         errors.append("pyproject version must be dynamic")
-    if "version" in project_map:
+    if "version" in project:
         errors.append("pyproject must not have a static version")
-    tool_map = tool if isinstance(tool, dict) else {}
-    hatch = tool_map.get("hatch")
-    hatch_map = hatch if isinstance(hatch, dict) else {}
-    version_config = hatch_map.get("version")
-    config = version_config if isinstance(version_config, dict) else {}
-    path = config.get("path")
-    normalized = str(path).replace("\\", "/") if isinstance(path, str) else ""
-    if normalized != "src/python_mcp_bootstrap/__init__.py":
+    hatch = tool.get("hatch")
+    vcfg = hatch.get("version") if isinstance(hatch, dict) else None
+    path = vcfg.get("path") if isinstance(vcfg, dict) else None
+    norm = str(path).replace("\\", "/") if isinstance(path, str) else ""
+    if norm != "src/python_mcp_bootstrap/__init__.py":
         errors.append("hatch version path is not the package __init__")
     return errors
 
@@ -671,130 +414,109 @@ def run_check(
     releases: ReleaseStore | None = None,
 ) -> CheckResult:
     """Verify release invariants without printing; returns failures and skips."""
-
-    failures: list[str] = []
-    skips: list[str] = []
+    failures, skips = [], []
     store: ReleaseStore = releases if releases is not None else GhCliReleaseStore()
 
-    def require(condition: bool, message: str) -> None:
-        if not condition:
-            failures.append(message)
+    def req(cond: bool, msg: str) -> None:
+        if not cond:
+            failures.append(msg)
 
-    pyproject_path = root / "pyproject.toml"
-    require(pyproject_path.is_file(), "missing pyproject.toml")
+    def read_req(rel: str) -> str | None:
+        if not (p := root / rel).is_file():
+            failures.append(f"missing {rel}")
+            return None
+        return p.read_text(encoding="utf-8")
+
     project: dict[str, object] = {}
-    tool_config: dict[str, object] = {}
-    if pyproject_path.is_file():
+    tool_cfg: dict[str, object] = {}
+    if (pyp_t := read_req("pyproject.toml")) is not None:
         try:
-            data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-            project = data.get("project", {})
-            tool_config = data.get("tool", {})
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+            data = tomllib.loads(pyp_t)
+            project = data["project"] if isinstance(data.get("project"), dict) else {}
+            tool_cfg = data["tool"] if isinstance(data.get("tool"), dict) else {}
+        except tomllib.TOMLDecodeError as exc:
             failures.append(f"unreadable pyproject.toml: {exc}")
-
     try:
-        version = package_version(root)
+        ver = package_version(root)
     except (OSError, RuntimeError) as exc:
         failures.append(f"unreadable package version: {exc}")
-        version = ""
-    require(project.get("name") == "python-mcp-bootstrap", "unexpected project name")
-    failures.extend(_version_config_errors(project, tool_config))
-    require(project.get("license") == "MIT", "project license is not MIT")
+        ver = ""
+    req(project.get("name") == "python-mcp-bootstrap", "unexpected project name")
+    failures.extend(_version_config_errors(project, tool_cfg))
+    req(project.get("license") == "MIT", "project license is not MIT")
 
-    core_path = root / "src" / "python_mcp_bootstrap" / "core.py"
-    require(core_path.is_file(), "missing core.py")
-    parsed_core = _CoreConstants.load(core_path) if core_path.is_file() else None
-    policy = (
-        VersionPolicy._from_constants(core_path, parsed_core) if parsed_core is not None else None
-    )
+    core_p = root / "src" / "python_mcp_bootstrap" / "core.py"
+    req(core_p.is_file(), "missing core.py")
+    parsed = _read_core(core_p) if core_p.is_file() else None
+    policy = VersionPolicy._from_parsed(core_p, *parsed) if parsed is not None else None
     if policy is None:
         failures.append("cannot read PIN and REQUIRED from core.py")
     else:
         failures.extend(policy.floor_errors())
-        require(
-            project.get("requires-python") == policy.requires_python,
-            f"requires-python is not {policy.requires_python}",
-        )
+        exp_req = policy.requires_python
+        req(project.get("requires-python") == exp_req, f"requires-python is not {exp_req}")
         if policy.syntax_error is not None:
             failures.append(policy.syntax_error)
-        require(not policy.imports_mcp, "core.py imports mcp")
-    if parsed_core is not None:
-        failures.extend(check_uv_manifest_sync(root, _core=parsed_core))
+        req(not policy.imports_mcp, "core.py imports mcp")
+    if parsed is not None:
+        failures.extend(check_uv_manifest_sync(root, _core=parsed))
 
     if tag is not None:
-        require(tag == f"v{version}", f"tag {tag!r} does not match version {version!r}")
-        if tag == f"v{version}":
-            tag_error, tag_skip = _check_annotated_tag(root, tag)
-            if tag_error:
-                failures.append(tag_error)
-            if tag_skip:
-                skips.append(tag_skip)
-            asset_failures, asset_skips = _release_asset_check(root, tag, version, store)
-            failures.extend(asset_failures)
-            skips.extend(asset_skips)
+        req(tag == f"v{ver}", f"tag {tag!r} does not match version {ver!r}")
+        if tag == f"v{ver}":
+            cat = _git(root, "cat-file", "-t", f"refs/tags/{tag}")
+            if cat.returncode != 0:
+                skips.append(
+                    f"release check: tag {tag!r} is not present; skipping annotated-tag check"
+                )
+            elif cat.stdout.strip() != "tag":
+                failures.append(f"tag {tag!r} is not annotated")
+            af, ask = _release_asset_check(root, tag, ver, store)
+            failures.extend(af)
+            skips.extend(ask)
     if dist is not None:
-        if version:
-            failures.extend(_dist_errors(dist, version))
-        else:
-            failures.append(
-                "release asset check: dist was given but the package version is unreadable"
-            )
+        msg = "release asset check: dist was given but the package version is unreadable"
+        failures.extend(_dist_errors(dist, ver) if ver else [msg])
 
-    pin_path = root / ".python-version"
-    require(pin_path.is_file(), "missing .python-version")
-    if pin_path.is_file() and policy is not None:
-        require(
-            pin_path.read_text(encoding="utf-8").strip() == policy.pin_line,
-            f"python pin line is not {policy.pin_line}",
+    if (pin_t := read_req(".python-version")) is not None and policy is not None:
+        req(pin_t.strip() == policy.pin_line, f"python pin line is not {policy.pin_line}")
+    if (lic_t := read_req("LICENSE")) is not None:
+        req("MIT License" in lic_t, "LICENSE is not MIT")
+    if (sec_t := read_req("SECURITY.md")) is not None and ver:
+        sup = ".".join(ver.split(".")[:2]) + ".x"
+        pat = rf"^\|\s*{re.escape(sup)}\s*\|\s*yes\s*\|\s*$"
+        req(
+            bool(re.search(pat, sec_t, re.M | re.I)),
+            f"SECURITY.md does not list {sup} as supported",
         )
+    if (cl_t := read_req("CHANGELOG.md")) is not None:
+        pat = rf"^## {re.escape(ver)} — \d{{4}}-\d{{2}}-\d{{2}}$"
+        req(bool(re.search(pat, cl_t, re.M)), "CHANGELOG has no dated release entry")
+        heads = re.findall(r"^## (\d+\.\d+\.\d+) — \d{4}-\d{2}-\d{2}$", cl_t, re.M)
+        for v, n in sorted(Counter(heads).items()):
+            req(n <= 1, f"CHANGELOG has duplicate entries for {v}")
 
-    license_path = root / "LICENSE"
-    require(license_path.is_file(), "missing LICENSE")
-    if license_path.is_file():
-        require("MIT License" in license_path.read_text(encoding="utf-8"), "LICENSE is not MIT")
-
-    security_path = root / "SECURITY.md"
-    require(security_path.is_file(), "missing SECURITY.md")
-    if security_path.is_file() and version:
-        supported_line = _supported_minor_line(version)
-        supported_row = re.compile(
-            rf"^\|\s*{re.escape(supported_line)}\s*\|\s*yes\s*\|\s*$",
-            re.MULTILINE | re.IGNORECASE,
-        )
-        require(
-            bool(supported_row.search(security_path.read_text(encoding="utf-8"))),
-            f"SECURITY.md does not list {supported_line} as supported",
-        )
-
-    changelog = root / "CHANGELOG.md"
-    require(changelog.is_file(), "missing CHANGELOG.md")
-    if changelog.is_file():
-        text = changelog.read_text(encoding="utf-8")
-        heading = re.compile(rf"^## {re.escape(version)} — \d{{4}}-\d{{2}}-\d{{2}}$", re.MULTILINE)
-        require(bool(heading.search(text)), "CHANGELOG has no dated release entry")
-        failures.extend(_duplicate_heading_errors(text))
-
-    notes = root / "docs" / "releases" / f"{version}.md"
-    require(notes.is_file(), f"missing release notes: {notes}")
-
-    require((root / "scripts" / "vendor.py").is_file(), "missing scripts/vendor.py")
-    require((root / "docs" / "integration.md").is_file(), "missing docs/integration.md")
-
+    notes = root / "docs" / "releases" / f"{ver}.md"
+    req(notes.is_file(), f"missing release notes: {notes}")
+    for rel in ("scripts/vendor.py", "docs/integration.md"):
+        req((root / rel).is_file(), f"missing {rel}")
     if not allow_dirty:
-        status = _git(root, "status", "--porcelain")
-        if status.returncode != 0:
+        st = _git(root, "status", "--porcelain")
+        if st.returncode != 0:
             failures.append("not a Git checkout")
-        elif status.stdout.strip():
+        elif st.stdout.strip():
             failures.append("working tree is dirty")
-
-    for name, text in _tracked_text(root).items():
-        if name == "scripts/release_check.py":
-            continue  # the checker owns the pattern list
-        lowered = text.lower()
-        for pattern in LOCAL_PATTERNS:
-            if pattern.lower() in lowered:
-                failures.append(f"machine-specific path or secret in {name}: {pattern}")
-
+    if (listed := _git(root, "ls-files")).returncode == 0:
+        for name in listed.stdout.splitlines():
+            if name == "scripts/release_check.py":
+                continue
+            try:
+                low = (root / name).read_text(encoding="utf-8").lower()
+            except (OSError, UnicodeDecodeError):
+                continue
+            for pat in LOCAL_PATTERNS:
+                if pat.lower() in low:
+                    failures.append(f"machine-specific path or secret in {name}: {pat}")
     return CheckResult(failures=failures, skips=skips)
 
 
@@ -807,32 +529,26 @@ def check(
     releases: ReleaseStore | None = None,
 ) -> list[str]:
     """Backwards-compatible release check returning failures and printing skips."""
-
-    result = run_check(root, allow_dirty=allow_dirty, tag=tag, dist=dist, releases=releases)
-    for notice in result.skips:
+    res = run_check(root, allow_dirty=allow_dirty, tag=tag, dist=dist, releases=releases)
+    for notice in res.skips:
         print(notice, file=sys.stderr)
-    return result.failures
+    return res.failures
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allow-dirty", action="store_true")
     parser.add_argument("--tag", help="release tag that must equal v<version>")
-    parser.add_argument(
-        "--dist",
-        type=Path,
-        help="distribution directory to checksum; problems are reported and not skipped",
-    )
+    parser.add_argument("--dist", type=Path, help="distribution directory to checksum")
     args = parser.parse_args(argv)
-    result = run_check(allow_dirty=args.allow_dirty, tag=args.tag, dist=args.dist)
-    for notice in result.skips:
+    res = run_check(allow_dirty=args.allow_dirty, tag=args.tag, dist=args.dist)
+    for notice in res.skips:
         print(notice, file=sys.stderr)
-    if result.failures:
-        for failure in result.failures:
-            print(f"release check failed: {failure}", file=sys.stderr)
-        return 1
-    print("release check: ok")
-    return 0
+    for f in res.failures:
+        print(f"release check failed: {f}", file=sys.stderr)
+    if not res.failures:
+        print("release check: ok")
+    return 1 if res.failures else 0
 
 
 if __name__ == "__main__":
