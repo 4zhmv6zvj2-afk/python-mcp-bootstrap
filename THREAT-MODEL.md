@@ -82,4 +82,4 @@
 
 ## Global invariants
 - G1 No target code runs with `shell=True` or downloads tools via `curl | sh`. Enforced: `src/python_mcp_bootstrap/core.py` `run_command`, `_default_exec`; `scripts/vendor.py` `git_commit`; `scripts/release_check.py` `_git`, `_release_assets`, `_download_assets`.
-- G2 `src/python_mcp_bootstrap/core.py` has zero third-party or MCP SDK dependencies and remains stdlib-only Python 3.12+ syntax. Enforced: `pyproject.toml` `dependencies = []`, `scripts/release_check.py` `check`.
+- G2 `src/python_mcp_bootstrap/core.py` has zero third-party or MCP SDK dependencies and remains stdlib-only Python 3.9+ syntax. Enforced: `pyproject.toml` `dependencies = []`, `scripts/release_check.py` `check`.

@@ -81,9 +81,33 @@ emit_consent_report() {
     fi
 }
 
+redact_text() {
+    printf '%s' "$1" | awk '
+        BEGIN { ORS = "" }
+        {
+            if (NR > 1) printf "\n"
+            line = $0
+            # Mask URL userinfo greedily up to the final @ before the host.
+            while (match(line, /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^[:space:]]*@/)) {
+                prefix = substr(line, 1, RSTART - 1)
+                matched = substr(line, RSTART, RLENGTH)
+                rest = substr(line, RSTART + RLENGTH)
+                sub(/:\/\/.*/, "://***@", matched)
+                if (matched == substr(line, RSTART, RLENGTH)) break
+                line = prefix matched rest
+            }
+            printf "%s", line
+        }
+    ' | sed -E \
+        -e 's/([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]|[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee])[[:space:]]*:[[:space:]]*[^[:space:]].*/\1: ***/g' \
+        -e 's/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[A-Za-z0-9._~+\/=-]{8,})/\1***/g' \
+        -e 's/([A-Za-z0-9_-]*([Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[A-Za-z0-9_-]*"?[[:space:]]*[=:][[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)/\1***/g' \
+        -e 's/(--[A-Za-z0-9_-]*([Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[A-Za-z0-9_-]*[[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)/\1***/g'
+}
+
 emit_error_report() {
     reason="$1"
-    detail="$2"
+    detail=$(redact_text "$2")
     extra_key="${3:-}"
     extra_val="${4:-}"
     if [ -n "$extra_key" ]; then
@@ -223,24 +247,59 @@ if [ "$UNAME_S" = "Darwin" ]; then
     fi
 fi
 
+is_xcode_stub_path() {
+    case "$1" in
+        /usr/bin/python3|/usr/bin/python|*xcrun*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
 is_blocked_xcode_stub() {
     cand="$1"
     [ "$IS_DARWIN" -eq 1 ] || return 1
     [ "$XCODE_CLT_OK" -eq 0 ] || return 1
-    case "$cand" in
-        /usr/bin/python3|/usr/bin/python)
-            return 0
-            ;;
-    esac
-    if [ -L "$cand" ] && command -v readlink >/dev/null 2>&1; then
-        target=$(readlink "$cand" 2>/dev/null || printf '')
-        case "$target" in
-            /usr/bin/python3|/usr/bin/python|*xcrun*)
-                return 0
+    if is_xcode_stub_path "$cand"; then
+        return 0
+    fi
+    cur="$cand"
+    hops=0
+    while [ "$hops" -lt 20 ]; do
+        case "$cur" in
+            */*)
+                parent="${cur%/*}"
+                [ -n "$parent" ] || parent="/"
+                base="${cur##*/}"
+                ;;
+            *)
+                parent="."
+                base="$cur"
                 ;;
         esac
-    fi
-    return 1
+        canon_dir=$(CDPATH= cd -- "$parent" 2>/dev/null && pwd -P) || return 0
+        if [ "$canon_dir" = "/" ]; then
+            canon="/$base"
+        else
+            canon="$canon_dir/$base"
+        fi
+        if is_xcode_stub_path "$canon"; then
+            return 0
+        fi
+        [ -L "$canon" ] || return 1
+        command -v readlink >/dev/null 2>&1 || return 0
+        target=$(readlink "$canon" 2>/dev/null) || return 0
+        case "$target" in
+            /*) cur="$target" ;;
+            *) cur="$canon_dir/$target" ;;
+        esac
+        if is_xcode_stub_path "$cur"; then
+            return 0
+        fi
+        hops=$((hops + 1))
+    done
+    # Treat symlink loops as blocked stubs on Darwin without Xcode CLT.
+    return 0
 }
 
 probe_python_version() {
@@ -335,11 +394,13 @@ if [ -n "$PYTHON_OVERRIDE" ]; then
 fi
 
 # 1. Existing project .venv Python (>= REQUIRED).
+FOUND_PYTHON_VER=""
 VENV_PY="$ROOT/$VENV_DIR/bin/python"
 if venv_ver=$(probe_python_version "$VENV_PY"); then
     if ver_ge "$venv_ver" "$REQUIRED_NORM"; then
         handoff_python "$VENV_PY" "$@"
     fi
+    FOUND_PYTHON_VER="$venv_ver"
 fi
 
 # 2. Existing uv in .uv-bin/, PATH, ~/.local/bin, ~/.cargo/bin (>= UV_MIN_FOR_PIN).
@@ -393,7 +454,6 @@ if [ -n "$GOOD_UV" ]; then
 fi
 
 # 3. Existing usable Python >= REQUIRED (/opt/homebrew/bin, /usr/local/bin, PATH).
-FOUND_PYTHON_VER=""
 check_python_candidate() {
     cand="$1"
     shift
@@ -537,10 +597,31 @@ if [ -z "$GOOD_UV" ]; then
         esac
     done < "$TMP_WORKDIR/members.txt"
 
+    if ! tar -tvzf "$ARCHIVE_PATH" > "$TMP_WORKDIR/entries.txt" 2>/dev/null; then
+        emit_error_report "provision_failed" "failed to inspect downloaded uv archive entries"
+        exit 5
+    fi
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        case "$entry" in
+            -*|d*)
+                ;;
+            *)
+                emit_error_report "provision_failed" "unsafe non-regular entry in uv archive: $entry"
+                exit 5
+                ;;
+        esac
+    done < "$TMP_WORKDIR/entries.txt"
+
     EXTRACT_DIR="$TMP_WORKDIR/extract"
     mkdir -p "$EXTRACT_DIR"
     if ! tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"; then
         emit_error_report "provision_failed" "failed to extract uv archive"
+        exit 5
+    fi
+
+    if [ -n "$(find "$EXTRACT_DIR" -type l | head -n 1 || true)" ]; then
+        emit_error_report "provision_failed" "unsafe symlink extracted from uv archive"
         exit 5
     fi
 
@@ -569,8 +650,7 @@ export UV_PYTHON_PREFERENCE="only-managed"
 export UV_NO_PROGRESS="1"
 
 if ! install_err=$("$GOOD_UV" python install "$PIN" 2>&1 >/dev/null); then
-    safe_err=$(printf '%s' "$install_err" | sed 's#\([A-Za-z][A-Za-z0-9+.-]*://\)[^[:space:]@]*@#\1***@#g')
-    emit_error_report "provision_failed" "uv python install $PIN failed: $safe_err"
+    emit_error_report "provision_failed" "uv python install $PIN failed: $install_err"
     exit 5
 fi
 

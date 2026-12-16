@@ -70,6 +70,21 @@ function Emit-ConsentReport([string]$Reason, [object]$FoundVersion, [bool]$IsOve
     }
 }
 
+function Redact-Text([string]$Text) {
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $r = $Text
+    $r = [regex]::Replace($r, '([A-Za-z][A-Za-z0-9+.-]*://)\S*@', '${1}***@')
+    $r = [regex]::Replace($r, '(?i)(?<![A-Za-z0-9_-])((?:proxy-)?authorization\s*:\s*(?:(?:basic|bearer|token|digest|negotiate|ntlm|oauth|apikey|aws4-hmac-sha256)[ \t]+)?)[^\r\n]+', '${1}***')
+    $r = [regex]::Replace($r, '(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie\s*:\s*)[^\r\n]+', '${1}***')
+    $r = [regex]::Replace($r, '(?i)\b(bearer[ \t]+)(?:"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|[A-Za-z0-9._~+/=-]{8,})', '${1}***')
+    $r = [regex]::Replace($r, '(?i)((?:\\?["''])?(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:tokens?|api[_-]?keys?|passwords?|passwd|secrets?|private[_-]?keys?|access[_-]?keys?)[A-Za-z0-9_-]*(?:\\?["''])?\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|\[[^\]\r\n]*\]|\S+)', '${1}***')
+    $r = [regex]::Replace($r, '(?i)((?<![A-Za-z0-9_-])--[A-Za-z0-9_-]*(?:tokens?|api[_-]?keys?|passwords?|passwd|secrets?|private[_-]?keys?|access[_-]?keys?)[A-Za-z0-9_-]*[ \t]+)(?:"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|\S+)', '${1}***')
+    if ($r.Length -gt 2000) {
+        $r = $r.Substring($r.Length - 2000)
+    }
+    return $r
+}
+
 function Emit-ErrorReport([string]$Reason, [string]$Detail, [string]$Tip = "") {
     $payload = @{
         ok        = $false
@@ -77,7 +92,7 @@ function Emit-ErrorReport([string]$Reason, [string]$Detail, [string]$Tip = "") {
         app       = $APP_NAME
         reason    = $Reason
         card      = $CARD
-        detail    = $Detail
+        detail    = (Redact-Text $Detail)
     }
     if (-not [string]::IsNullOrEmpty($Tip)) {
         $payload["tip"] = $Tip
@@ -266,10 +281,14 @@ if ($null -ne $PythonOverride) {
 }
 
 # 1. Existing project .venv Python (>= REQUIRED).
+$FoundPythonVer = $null
 $VenvPython = Join-Path (Join-Path (Join-Path $ROOT $VENV_DIR) "Scripts") "python.exe"
 $venvVer = Probe-PythonVersion $VenvPython
-if ($null -ne $venvVer -and (Test-VerGe $venvVer $RequiredTuple)) {
-    Invoke-PythonHandoff $VenvPython
+if ($null -ne $venvVer) {
+    if (Test-VerGe $venvVer $RequiredTuple) {
+        Invoke-PythonHandoff $VenvPython
+    }
+    $FoundPythonVer = Format-Ver $venvVer
 }
 
 # 2. Existing uv in .uv-bin\, PATH, ~/.local/bin, ~/.cargo/bin, %LOCALAPPDATA%\uv, WinGet Links (>= UV_MIN_FOR_PIN).
@@ -327,7 +346,6 @@ if ($null -ne $GoodUv) {
 }
 
 # 3. Existing usable Python >= REQUIRED (py -3, python3, python on PATH).
-$FoundPythonVer = $null
 
 $pyLauncher = Get-Command "py" -ErrorAction SilentlyContinue
 if ($null -ne $pyLauncher -and -not [string]::IsNullOrWhiteSpace($pyLauncher.Source)) {

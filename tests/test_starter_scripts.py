@@ -162,6 +162,8 @@ def test_bootstrap_ps1_structural_and_security_contract() -> None:
     assert "UV_PYTHON_DOWNLOADS" in text
     assert "UV_PYTHON_PREFERENCE" in text
     assert "UV_NO_PROGRESS" in text
+    assert "Redact-Text" in text
+    assert r"([A-Za-z][A-Za-z0-9+.-]*://)\S*@" in text
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -245,20 +247,53 @@ def test_bootstrap_sh_never_invokes_usr_bin_python3_without_xcode_clt(
     script = _copy_starter(project)
     tool_bin = _isolated_tool_bin(tmp_path)
 
-    # Simulate macOS where `xcode-select -p` exits 1 and a symlink points to /usr/bin/python3.
+    # Simulate macOS where `xcode-select -p` exits 1 and symlinks (direct, relative, multi-hop)
+    # resolve to /usr/bin/python3.
     _write_exec(
         tool_bin / "uname",
         '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Darwin; else echo arm64; fi\n',
     )
     _write_exec(tool_bin / "xcode-select", "#!/bin/sh\nexit 1\n")
+
+    # 1. Direct absolute symlink
     (tool_bin / "python3").symlink_to("/usr/bin/python3")
+    res = _run_sh(script, [], tool_bin=tool_bin, home=tmp_path / "home")
+    assert res.returncode == 3, res.stderr
+    report = json.loads(res.stdout)
+    assert report["reason"] == "python_missing"
+    assert report["found"] is None
+
+    # 2. Relative symlink (../../../../usr/bin/python3)
+    (tool_bin / "python3").unlink()
+    rel_target = os.path.relpath("/usr/bin/python3", tool_bin)
+    (tool_bin / "python3").symlink_to(rel_target)
+    res_rel = _run_sh(script, [], tool_bin=tool_bin, home=tmp_path / "home")
+    assert res_rel.returncode == 3, res_rel.stderr
+    assert json.loads(res_rel.stdout)["reason"] == "python_missing"
+
+    # 3. Multi-hop symlink (python3 -> pyhop -> /usr/bin/python3)
+    (tool_bin / "python3").unlink()
+    hop = tool_bin / "pyhop"
+    hop.symlink_to("/usr/bin/python3")
+    (tool_bin / "python3").symlink_to("pyhop")
+    res_hop = _run_sh(script, [], tool_bin=tool_bin, home=tmp_path / "home")
+    assert res_hop.returncode == 3, res_hop.stderr
+    assert json.loads(res_hop.stdout)["reason"] == "python_missing"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_records_old_venv_as_python_too_old(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    venv_py = project / ".venv" / "bin" / "python"
+    _write_exec(venv_py, "#!/bin/sh\necho '3.9.6'\n")
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
 
     res = _run_sh(script, [], tool_bin=tool_bin, home=tmp_path / "home")
     assert res.returncode == 3, res.stderr
     report = json.loads(res.stdout)
-    # Must report python_missing (not python_too_old from /usr/bin/python3).
-    assert report["reason"] == "python_missing"
-    assert report["found"] is None
+    assert report["reason"] == "python_too_old"
+    assert report["found"] == "3.9.6"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -381,6 +416,36 @@ def test_bootstrap_sh_rejects_hash_mismatch_network_error_bad_arch_and_traversal
     assert res_trav.returncode == 5
     assert "unsafe path" in json.loads(res_trav.stdout)["detail"]
     assert not (proj_trav / "evil").exists()
+
+    # 2b. Symlink entry in tar archive even with matching checksum.
+    sym_buf = io.BytesIO()
+    with tarfile.open(fileobj=sym_buf, mode="w:gz") as tar:
+        sym = tarfile.TarInfo(name="uv-dir/uv")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "/etc/passwd"
+        tar.addfile(sym)
+    sym_bytes = sym_buf.getvalue()
+    sym_tar = tmp_path / "sym.tar.gz"
+    sym_tar.write_bytes(sym_bytes)
+    sym_sha = hashlib.sha256(sym_bytes).hexdigest()
+    proj_sym = tmp_path / "symlink-tar"
+    proj_sym.mkdir()
+    script_sym = _copy_starter(proj_sym)
+    script_sym.write_text(
+        script_sym.read_text(encoding="utf-8").replace(core.UV_SHA256["linux-x86_64"][1], sym_sha),
+        encoding="utf-8",
+        newline="\n",
+    )
+    _write_exec(
+        tool_bin / "curl",
+        f"#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n"
+        f'  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
+        f"  shift\ndone\ncp '{sym_tar}' \"$out\"\n",
+    )
+    res_sym = _run_sh(script_sym, ["--install-python"], tool_bin=tool_bin, home=tmp_path / "home")
+    assert res_sym.returncode == 5
+    assert "unsafe" in json.loads(res_sym.stdout)["detail"]
+    assert not (proj_sym / ".uv-bin" / "uv").exists()
 
     # 3. Network failure.
     _write_exec(tool_bin / "curl", "#!/bin/sh\nexit 22\n")
@@ -508,6 +573,36 @@ def test_bootstrap_sh_hands_off_to_path_python_and_forwards_flags(tmp_path: Path
     lines = res.stdout.splitlines()
     assert lines[0] == f"ENTRY={project / 'first_run.py'}"
     assert lines[1:] == ["ARG=--install-python", "ARG=--no-reviewer"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
+def test_bootstrap_sh_redacts_credentials_in_error_details(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    script = _copy_starter(project)
+    tool_bin = _isolated_tool_bin(tmp_path)
+    _write_exec(
+        tool_bin / "uv",
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo \'uv 0.13.7\'; exit 0; fi\n'
+        'if [ "$1" = "python" ] && [ "$2" = "find" ]; then exit 1; fi\n'
+        'if [ "$1" = "python" ] && [ "$2" = "install" ]; then\n'
+        "  echo 'https://user:p@ssword@proxy.example:8443' >&2\n"
+        "  echo 'Authorization: Bearer tok_supersecret_99' >&2\n"
+        "  echo 'api_key=my_secret_api_key_value' >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "exit 2\n",
+    )
+
+    res = _run_sh(script, ["--install-python"], tool_bin=tool_bin, home=tmp_path / "home")
+    assert res.returncode == 5
+    report = json.loads(res.stdout)
+    detail = report["detail"]
+    for secret in ("p@ssword", "tok_supersecret_99", "my_secret_api_key_value"):
+        assert secret not in detail
+    assert "https://***@proxy.example:8443" in detail
+    assert "***" in detail
 
 
 def _find_powershell() -> str | None:
