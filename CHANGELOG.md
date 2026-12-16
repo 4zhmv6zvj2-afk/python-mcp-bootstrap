@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.4.0 — 2026-12-16
+
+Zero-Python and zero-`uv` bootstrap support with Python-free starter scripts (`bootstrap.sh`, `bootstrap.ps1`), SHA-256-verified project-local `uv` provisioning, three-file vendoring, and full contract/threat-model alignment while preserving all v0.3.4 contracts and exit codes.
+
+### Added
+
+- **Python-free starter scripts (`bootstrap.sh` / `bootstrap.ps1`):** Added
+  vendored POSIX `sh` and PowerShell 5.1+ / 7+ starters under
+  `src/python_mcp_bootstrap/` with configurable defaults (`ENTRYPOINT`, `PIN`,
+  `REQUIRED`, `VENV_DIR`, `PYTHON_DIR`, `UV_BIN_DIR`), clean forwarding of
+  unknown CLI flags, safe detection order (`.venv` → `uv >= UV_MIN_FOR_PIN` →
+  existing Python `>= REQUIRED`), macOS Xcode CLT check (`xcode-select -p`)
+  before touching `/usr/bin/python3`, Windows Store alias filtering, and
+  credential-redacted error reporting.
+- **Consented, SHA-256-verified `uv` provisioning in `core.py`:** Added
+  `UV_BIN_DIR = ".uv-bin"`, `UV_VERSION = "0.13.7"`, `UV_DOWNLOAD_BASE`,
+  `UV_SHA256` manifest, `BootstrapSpec.uv_bin_dir`, and
+  `BootstrapSpec.download_uv`. After `--install-python` consent, missing or
+  outdated `uv` is downloaded over HTTPS, verified against the embedded SHA-256
+  digest, safely extracted (rejecting path traversal, symlinks, hardlinks, and
+  oversized entries) into `root / spec.uv_bin_dir`, or falls back cleanly to
+  `needs_uv` / `provision_failed`.
+- **Three-file vendoring & manifest sync:** Extended `scripts/vendor.py` with
+  `--with-starters`, `--starters-dir`, `VENDOR.json` `"files"` SHA-256 tracking,
+  and `check_uv_manifest_sync()`.
+
+### Changed
+
+- Updated `find_uv(root=None, *, uv_bin_dir=UV_BIN_DIR, min_version=UV_MIN_FOR_PIN)`
+  to search `root / uv_bin_dir` first and prefer candidates meeting
+  `UV_MIN_FOR_PIN`, while keeping `python_mcp_bootstrap --check` subprocess-free
+  via `min_version=None`.
+- Updated `docs/contract.md`, `docs/integration.md`, `THREAT-MODEL.md`,
+  `README.md`, `SECURITY.md`, and `GLOSSARY.md` to document starter scripts,
+  `uv_bin_dir`, `download_uv`, and three-file vendoring.
+
 ## 0.3.4 — 2026-12-13
 
 Python 3.9+ import and runtime compatibility for the vendored bootstrap core so consumer wrappers running on older system interpreters cleanly report `python_too_old` and support `--install-python`.

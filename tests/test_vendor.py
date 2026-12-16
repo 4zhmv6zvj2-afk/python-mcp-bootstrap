@@ -234,3 +234,54 @@ def test_vendor_tests_avoid_platform_dependent_write_text_newlines() -> None:
         ):
             offenders.append(node.lineno)
     assert offenders == [], f"write_text() without newline= on lines {offenders}"
+
+
+def test_vendor_with_starters_and_starters_dir(tmp_path: Path) -> None:
+    target_same = tmp_path / "same"
+    res_same = vendor(target_same, _dest(), with_starters=True)
+    assert res_same["ok"] is True
+    sh_same = target_same / "src/example/_vendor/bootstrap.sh"
+    ps1_same = target_same / "src/example/_vendor/bootstrap.ps1"
+    assert sh_same.is_file()
+    assert ps1_same.is_file()
+    assert vendor(target_same, _dest(), with_starters=True, check=True)["ok"] is True
+
+    target_root = tmp_path / "root-starters"
+    res_root = vendor(target_root, "_vendor/python_mcp_bootstrap.py", starters_dir=".")
+    assert res_root["ok"] is True
+    sh_root = target_root / "bootstrap.sh"
+    ps1_root = target_root / "bootstrap.ps1"
+    assert sh_root.is_file()
+    assert ps1_root.is_file()
+    manifest = json.loads((target_root / "_vendor/VENDOR.json").read_text(encoding="utf-8"))
+    assert manifest["files"]["_vendor/python_mcp_bootstrap.py"] == sha256(
+        target_root / "_vendor/python_mcp_bootstrap.py"
+    )
+    assert manifest["files"]["bootstrap.sh"] == sha256(sh_root)
+    assert manifest["files"]["bootstrap.ps1"] == sha256(ps1_root)
+    assert (
+        vendor(target_root, "_vendor/python_mcp_bootstrap.py", starters_dir=".", check=True)["ok"]
+        is True
+    )
+
+    # Tampering with a vendored starter is detected by --check.
+    sh_root.write_text("#!/bin/sh\necho tampered\n", encoding="utf-8", newline="\n")
+    tampered = vendor(target_root, "_vendor/python_mcp_bootstrap.py", starters_dir=".", check=True)
+    assert tampered["ok"] is False
+    assert any("bootstrap.sh" in err for err in tampered["errors"])
+
+    # Missing starter is detected by --check.
+    ps1_root.unlink()
+    missing = vendor(target_root, "_vendor/python_mcp_bootstrap.py", starters_dir=".", check=True)
+    assert missing["ok"] is False
+    assert any("missing vendored file" in err for err in missing["errors"])
+
+
+def test_vendor_starters_dir_validation(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="inside target"):
+        vendor(tmp_path, _dest(), starters_dir="../escape")
+    with pytest.raises(ValueError, match="empty"):
+        vendor(tmp_path, _dest(), starters_dir="  ")
+    source = _synthetic_source(tmp_path / "no-starters")
+    with pytest.raises(FileNotFoundError, match=r"bootstrap\.sh"):
+        vendor(tmp_path / "consumer", _dest(), source_root=source, with_starters=True)

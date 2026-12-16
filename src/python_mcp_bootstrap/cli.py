@@ -46,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
         "version": __version__,
         "required": f">={floor_text(REQUIRED)}",
         "pin": PIN,
-        "uv": find_uv(),
+        "uv": find_uv(min_version=None),
     }
     json.dump(payload, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")

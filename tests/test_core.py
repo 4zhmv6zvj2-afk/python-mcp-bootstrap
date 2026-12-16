@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import io
 import os
+import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -89,6 +91,8 @@ def test_spec_defaults_are_the_shared_contract() -> None:
     assert spec.venv_dir == ".venv"
     assert spec.python_dir == ".uv-python"
     assert spec.pin_file == ".python-version"
+    assert spec.uv_bin_dir == ".uv-bin"
+    assert spec.download_uv is True
 
 
 def test_spec_default_card_follows_a_pin_override() -> None:
@@ -140,6 +144,12 @@ def test_spec_rejects_empty_app_and_bad_pin() -> None:
         BootstrapSpec(app="example-mcp", card=" ")
     with pytest.raises(ValueError, match="repair_card"):
         BootstrapSpec(app="example-mcp", repair_card=" ")
+    with pytest.raises(ValueError, match="uv_bin_dir"):
+        BootstrapSpec(app="example-mcp", uv_bin_dir=" ")
+    with pytest.raises(ValueError, match="uv_bin_dir"):
+        BootstrapSpec(app="example-mcp", uv_bin_dir="../uv-bin")
+    with pytest.raises(ValueError, match="download_uv"):
+        BootstrapSpec(app="example-mcp", download_uv="yes")  # type: ignore[arg-type]
 
 
 def test_spec_requirements_are_copied_and_validated() -> None:
@@ -277,6 +287,94 @@ def test_find_uv_returns_none_when_nothing_exists(
     monkeypatch.setattr(core.shutil, "which", lambda _name: None)
     monkeypatch.setattr(core.Path, "home", classmethod(lambda _cls: tmp_path / "home"))
     assert find_uv() is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX uv path")
+def test_find_uv_prefers_project_bin_and_min_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    local_uv = project / ".uv-bin" / "uv"
+    local_uv.parent.mkdir(parents=True)
+    local_uv.write_text("#!/bin/sh\necho 'uv 0.13.7'\n", encoding="utf-8")
+    local_uv.chmod(0o755)
+
+    old_uv = tmp_path / "old" / "uv"
+    old_uv.parent.mkdir(parents=True)
+    old_uv.write_text("#!/bin/sh\necho 'uv 0.11.27'\n", encoding="utf-8")
+    old_uv.chmod(0o755)
+
+    good_uv = tmp_path / "home" / ".local" / "bin" / "uv"
+    good_uv.parent.mkdir(parents=True)
+    good_uv.write_text("#!/bin/sh\necho 'uv 0.13.7'\n", encoding="utf-8")
+    good_uv.chmod(0o755)
+
+    monkeypatch.setattr(core.shutil, "which", lambda _name: str(old_uv))
+    monkeypatch.setattr(core.Path, "home", classmethod(lambda _cls: tmp_path / "home"))
+
+    # Project-local .uv-bin is checked first.
+    assert find_uv(project) == str(local_uv)
+    # Without project .uv-bin, prefers ~/.local/bin (0.13.7) over PATH (0.11.27).
+    local_uv.unlink()
+    assert find_uv(project) == str(good_uv)
+    # With min_version=None, returns the first candidate without probing.
+    assert find_uv(project, min_version=None) == str(old_uv)
+    # When no candidate meets min_version, falls back to the first candidate.
+    good_uv.unlink()
+    assert find_uv(project) == str(old_uv)
+
+
+@pytest.mark.parametrize(
+    ("plat", "machine", "expected"),
+    [
+        ("darwin", "arm64", "darwin-arm64"),
+        ("darwin", "x86_64", "darwin-x86_64"),
+        ("darwin", "ppc", None),
+        ("linux", "x86_64", "linux-x86_64"),
+        ("linux", "aarch64", "linux-aarch64"),
+        ("linux", "armv7l", None),
+        ("win32", "AMD64", "windows-x86_64"),
+        ("win32", "ARM64", "windows-arm64"),
+        ("win32", "x86", None),
+        ("freebsd14", "amd64", None),
+    ],
+)
+def test_current_platform_key_maps_supported_hosts(
+    monkeypatch: pytest.MonkeyPatch, plat: str, machine: str, expected: str | None
+) -> None:
+    monkeypatch.setattr(sys, "platform", plat)
+    monkeypatch.setattr(core.platform, "machine", lambda: machine)
+    assert core._current_platform_key() == expected
+
+
+def test_download_https_rejects_non_https_and_oversized_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="non-HTTPS"):
+        core._download_https("http://example.com/uv.tar.gz", 10)
+
+    class FakeResponse(io.BytesIO):
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+    monkeypatch.setattr(
+        core.urllib.request,
+        "urlopen",
+        lambda _req, timeout: FakeResponse(b"ok-bytes"),
+    )
+    assert core._download_https("https://example.com/uv.tar.gz", 10) == b"ok-bytes"
+
+    monkeypatch.setattr(core, "_MAX_UV_ARCHIVE_BYTES", 4)
+    monkeypatch.setattr(
+        core.urllib.request,
+        "urlopen",
+        lambda _req, timeout: FakeResponse(b"too-many-bytes"),
+    )
+    with pytest.raises(ValueError, match="exceeds"):
+        core._download_https("https://example.com/uv.tar.gz", 10)
 
 
 def test_isolated_verify_still_imports_site_packages(tmp_path: Path) -> None:

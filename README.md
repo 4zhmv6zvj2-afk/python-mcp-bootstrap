@@ -61,8 +61,13 @@ python first_run.py --python /path/to/python
 - It will not download Python without `--install-python`.
 - It will not change your system Python or system packages.
 - It will not delete an existing `.venv`; a wrong one is moved aside.
-- It will not run `curl | sh`. If `uv` is missing, it prints a tip with the
-  official uv installation page and stops. It never runs that tip.
+- It will not run `curl | sh` or `irm | iex`. After `--install-python`, if `uv` is
+  missing (or older than `UV_MIN_FOR_PIN`), it can download the pinned `uv`
+  release archive over HTTPS, verify its SHA-256 against an embedded checksum
+  table, and extract `uv` into project-local `.uv-bin/`. When automatic `uv`
+  download is disabled (`download_uv=False` or `MCP_BOOTSTRAP_NO_UV_DOWNLOAD=1`),
+  it prints a tip with the official uv installation page and stops. That tip is
+  never executed.
 - It will not run commands through a shell.
 - It masks credential-shaped values in its reports and captured output.
 
@@ -193,13 +198,15 @@ the 3.12–3.15 lines plus a Python 3.9 smoke check.
 
 ### Vendoring
 
-Consumers copy `core.py` and a `VENDOR.json` manifest instead of taking a
-runtime dependency:
+Consumers copy `core.py` (and optionally the zero-Python starter scripts
+`bootstrap.sh` and `bootstrap.ps1`) plus a `VENDOR.json` manifest instead of
+taking a runtime dependency:
 
 ```bash
 python scripts/vendor.py \
   --target /path/to/consumer \
-  --dest src/example/_vendor/python_mcp_bootstrap.py
+  --dest src/example/_vendor/python_mcp_bootstrap.py \
+  --starters-dir .
 ```
 
 Use `--check` to verify a pinned copy. The example app vendors `core.py` into
