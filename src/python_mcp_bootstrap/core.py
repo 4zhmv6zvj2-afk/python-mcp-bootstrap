@@ -294,7 +294,9 @@ _VALUE_LONG_FLAGS = frozenset(
         "--extra-index-url",
         "--requirement",
         "--constraint",
+        "--config-setting",
         "--config-settings",
+        "--config-settings-package",
         "--only-binary",
         "--no-binary",
         "--upgrade-strategy",
@@ -306,15 +308,16 @@ _FILE_URL = re.compile(r"(?i)^(?:[a-z0-9.+-]+\+)?file:")
 
 
 _RESERVED_SHORT_FLAGS = frozenset({"t", "p"})
-_VALUE_SHORT_FLAGS = frozenset({"e", "r", "c", "f", "i", "C"})
+_VALUE_SHORT_FLAGS = frozenset({"e", "r", "c", "b", "f", "i", "C"})
 
 
 def _is_unsafe_install_value(value: str) -> bool:
     """True when an install value names a local file/VCS-file URL or escapes the project."""
 
-    if _FILE_URL.match(value) or _escapes_project(value):
+    stripped = value.strip()
+    if _FILE_URL.match(stripped) or _escapes_project(stripped):
         return True
-    head, sep, tail = value.partition("@")
+    head, sep, tail = stripped.partition("@")
     if sep and "://" not in head:
         target = tail.strip()
         if _FILE_URL.match(target) or _escapes_project(target):
@@ -331,6 +334,12 @@ def _short_flag_problem(value: str) -> bool:
 
     cluster = value[1:]
     for idx, char in enumerate(cluster):
+        if (
+            char in ("/", "\\", ":")
+            or cluster.startswith("..", idx)
+            or cluster.lower().startswith("file:", idx)
+        ):
+            return True
         if char in _RESERVED_SHORT_FLAGS:
             return True
         if char in _VALUE_SHORT_FLAGS:
@@ -343,6 +352,16 @@ def _short_flag_problem(value: str) -> bool:
                 return any(_is_unsafe_install_value(part) for part in tail.split("=")[1:])
             return False
     return "/" in cluster or "\\" in cluster or ".." in cluster
+
+
+def _short_flag_expects_config_value(value: str) -> bool:
+    """True when a short flag ends with ``-C`` expecting ``KEY=VALUE`` next."""
+
+    cluster = value[1:]
+    for idx, char in enumerate(cluster):
+        if char in _VALUE_SHORT_FLAGS:
+            return char == "C" and not cluster[idx + 1 :]
+    return False
 
 
 def _require_project_install_args(values: object) -> None:
@@ -359,9 +378,18 @@ def _require_project_install_args(values: object) -> None:
 
     if isinstance(values, str) or not isinstance(values, (tuple, list)):
         raise ValueError(f"install_args must be a sequence of strings: {values!r}")
+    expect_config_value = False
     for value in values:
         if not isinstance(value, str):
             raise ValueError(f"install_args must be strings: {value!r}")
+        if expect_config_value:
+            expect_config_value = False
+            if _is_unsafe_install_value(value) or any(
+                _is_unsafe_install_value(part) for part in value.split("=")[1:]
+            ):
+                raise ValueError(f"install_args must stay inside the project: {value!r}")
+            if not value.startswith("-"):
+                continue
         if value.startswith("-"):
             if value.startswith("--"):
                 name = value.split("=", 1)[0]
@@ -375,6 +403,7 @@ def _require_project_install_args(values: object) -> None:
                     raise ValueError(
                         f"install_args must not redirect or escape the project: {value!r}"
                     )
+                expect_config_value = _short_flag_expects_config_value(value)
                 embedded = []
             if any(_is_unsafe_install_value(part) for part in embedded):
                 raise ValueError(f"install_args must stay inside the project: {value!r}")

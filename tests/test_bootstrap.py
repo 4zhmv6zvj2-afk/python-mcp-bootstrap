@@ -2126,7 +2126,7 @@ def test_post_handoff_does_not_resolve_venv_python_symlink_target(tmp_path: Path
     base_python.parent.mkdir(parents=True)
     base_python.write_text("#!/bin/sh\n", encoding="utf-8")
 
-    venv_py = tmp_path / ".venv" / "bin" / "python"
+    venv_py = venv_python(tmp_path, spec.venv_dir)
     venv_py.parent.mkdir(parents=True)
     try:
         venv_py.symlink_to(base_python)

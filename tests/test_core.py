@@ -471,6 +471,13 @@ def test_uv_install_is_a_human_tip_only() -> None:
         "-Ckey=file:///tmp/x",
         "-f/tmp/x://y",
         "-fC:tmp",
+        "-b/etc/passwd",
+        "-b../secret.txt",
+        "-bfile:///tmp/constraints.txt",
+        "-x/etc/passwd",
+        "-xfile:///tmp/constraints.txt",
+        " file:///tmp/x",
+        "--find-links= file:///tmp/x",
     ],
 )
 def test_spec_rejects_install_args_that_escape_the_project(value: str) -> None:
@@ -485,12 +492,17 @@ def test_spec_allows_short_flag_values_that_stay_local() -> None:
         "-e",
         ".",
         "-Ckey=value",
+        "-C",
+        "key=value",
+        "-b",
+        "requirements-build.txt",
         "-f",
         "dist/wheels",
         "-ihttps://user:token@example/simple",
         "-ihttps://example.com/file:foo",
     )
     assert BootstrapSpec(app="example-mcp", install_args=args).install_args == args
+    assert BootstrapSpec(app="example-mcp", install_args=("-C",)).install_args == ("-C",)
 
 
 def test_spec_allows_credentialed_url_install_args() -> None:
@@ -539,6 +551,13 @@ def test_spec_rejects_a_bare_string_install_args() -> None:
         ("--find-links=file:///tmp/wheels",),
         ("--find-links=git+file:///tmp/wheels",),
         ("--config-settings=k=file:///tmp/x",),
+        ("--config-setting", "key=file:///tmp/x"),
+        ("--config-setting=key=file:///tmp/x",),
+        ("--config-settings-package=pkg:k=file:///tmp/x",),
+        ("-C", "key=file:///tmp/x"),
+        ("-vC", "key=file:///tmp/x"),
+        ("-C", "key=/tmp/x"),
+        ("-C", "key=../x"),
         ("C:tmp",),
         ("--target=C:/tmp",),
     ],
