@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -98,11 +98,17 @@ class FakeHost:
         is_windows: bool | None = None,
         venv_python_override: Path | None = None,
         uv: str | None = "/fake/uv",
+        uv_version: core.Version | None = None,
         find_uv_fn: Callable[[], str | None] | None = None,
+        uv_manifest: Mapping[str, tuple[str, str]] | None = None,
         platform_key: str | None = None,
         download_fn: Callable[[str, int], bytes] | None = None,
         run: core.Runner | None = None,
         probe: core.Probe | None = None,
+        probe_and_verify_fn: Callable[
+            [Path, BootstrapSpec, Path, dict[str, str]], tuple[core.Version | None, bool]
+        ]
+        | None = None,
         exec_fn: core.Exec | None = None,
         rename_fn: Callable[[Path, Path], None] | None = None,
     ) -> None:
@@ -112,26 +118,44 @@ class FakeHost:
         self.is_windows = (os.name == "nt") if is_windows is None else is_windows
         self._venv_python_override = venv_python_override
         self._uv = uv
+        self._uv_version = uv_version
         self._find_uv_fn = find_uv_fn
+        self._uv_manifest: Mapping[str, tuple[str, str]] = (
+            uv_manifest if uv_manifest is not None else core.UV_SHA256
+        )
         self._platform_key = platform_key
         self._download_fn = download_fn
         self.runner: core.Runner = run if run is not None else RunRecorder()
         self._probe: core.Probe = probe if probe is not None else (lambda _exe: (3, 15, 2))
+        self._probe_and_verify_fn = probe_and_verify_fn
         self.execs = ExecRecorder()
         self._exec_fn = exec_fn
         self._rename_fn = rename_fn
         self.reports: list[dict[str, Any]] = []
+
+    @property
+    def uv_manifest(self) -> Mapping[str, tuple[str, str]]:
+        return self._uv_manifest
 
     def venv_python(self, root: Path, venv_dir: str) -> Path:
         if self._venv_python_override is not None:
             return self._venv_python_override
         return core._venv_python_for_platform(root, venv_dir, is_windows=self.is_windows)
 
-    def find_uv(self, root: Path | None = None, uv_bin_dir: str = core.UV_BIN_DIR) -> str | None:
-        del root, uv_bin_dir
-        if self._find_uv_fn is not None:
-            return self._find_uv_fn()
-        return self._uv
+    def find_uv(
+        self,
+        root: Path | None = None,
+        uv_bin_dir: str = core.UV_BIN_DIR,
+        *,
+        min_version: core.Version | None = core.UV_MIN_FOR_PIN,
+    ) -> core._ResolvedUv | None:
+        del root, uv_bin_dir, min_version
+        path = self._find_uv_fn() if self._find_uv_fn is not None else self._uv
+        if not path:
+            return None
+        if self._uv_version is not None:
+            return core._ResolvedUv(path=path, version=self._uv_version, version_known=True)
+        return core._ResolvedUv(path=path)
 
     def platform_key(self) -> str | None:
         return self._platform_key
@@ -148,6 +172,16 @@ class FakeHost:
 
     def probe(self, exe: str) -> core.Version | None:
         return self._probe(exe)
+
+    def probe_and_verify(
+        self, python: Path, spec: BootstrapSpec, root: Path, env: dict[str, str]
+    ) -> tuple[core.Version | None, bool]:
+        if self._probe_and_verify_fn is not None:
+            return self._probe_and_verify_fn(python, spec, root, env)
+        found = self.probe(str(python))
+        if not found or found < spec.required:
+            return (found, False)
+        return (found, core._installed(python, spec, root, env, self.run))
 
     def exec(self, path: str, argv: list[str], env: dict[str, str]) -> int | None:
         if self._exec_fn is not None:
@@ -1837,7 +1871,6 @@ def _make_zip(entries: list[tuple[str, bytes, int]]) -> bytes:
 )
 def test_provision_downloads_verifies_and_extracts_uv_when_missing(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     platform_key: str,
     is_windows: bool,
     exe_name: str,
@@ -1849,7 +1882,6 @@ def test_provision_downloads_verifies_and_extracts_uv_when_missing(
         archive = _make_tar_gz([(f"uv-aarch64-apple-darwin/{exe_name}", b"fake-uv-bin", 0)])
         archive_name = "uv-aarch64-apple-darwin.tar.gz"
     digest = hashlib.sha256(archive).hexdigest()
-    monkeypatch.setitem(core.UV_SHA256, platform_key, (archive_name, digest))
 
     downloads: list[str] = []
     runner = RunRecorder()
@@ -1857,6 +1889,7 @@ def test_provision_downloads_verifies_and_extracts_uv_when_missing(
         uv=None,
         is_windows=is_windows,
         platform_key=platform_key,
+        uv_manifest={platform_key: (archive_name, digest)},
         download_fn=lambda url, _timeout: downloads.append(url) or archive,
         run=runner,
         current=(3, 11, 13),
@@ -1872,12 +1905,9 @@ def test_provision_downloads_verifies_and_extracts_uv_when_missing(
     assert runner.calls[0][0][0] == str(installed_uv)
 
 
-def test_provision_replaces_old_uv_with_pinned_download(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_provision_replaces_old_uv_with_pinned_download(tmp_path: Path) -> None:
     archive = _make_tar_gz([("uv-aarch64-apple-darwin/uv", b"fresh-uv", 0)])
     digest = hashlib.sha256(archive).hexdigest()
-    monkeypatch.setitem(core.UV_SHA256, "darwin-arm64", ("uv-aarch64-apple-darwin.tar.gz", digest))
 
     calls: list[list[str]] = []
 
@@ -1893,6 +1923,7 @@ def test_provision_replaces_old_uv_with_pinned_download(
         uv="/old/uv",
         is_windows=False,
         platform_key="darwin-arm64",
+        uv_manifest={"darwin-arm64": ("uv-aarch64-apple-darwin.tar.gz", digest)},
         download_fn=lambda _url, _t: archive,
         run=runner,
         probe=lambda _exe: (3, 15, 2),
@@ -1999,7 +2030,6 @@ def test_provision_rejects_uv_hash_mismatch_and_network_errors(tmp_path: Path) -
 )
 def test_provision_rejects_unsafe_or_incomplete_uv_archives(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     platform_key: str,
     is_windows: bool,
     archive_name: str,
@@ -2007,12 +2037,12 @@ def test_provision_rejects_unsafe_or_incomplete_uv_archives(
 ) -> None:
     archive = payload_fn()
     digest = hashlib.sha256(archive).hexdigest()
-    monkeypatch.setitem(core.UV_SHA256, platform_key, (archive_name, digest))
 
     host = FakeHost(
         uv=None,
         is_windows=is_windows,
         platform_key=platform_key,
+        uv_manifest={platform_key: (archive_name, digest)},
         download_fn=lambda _url, _t: archive,
     )
     result = provision(tmp_path, _spec(), _host=host)
@@ -2417,3 +2447,115 @@ def test_next_command_ignores_untrusted_starter_values_and_never_interpolates(
         assert weird_exe not in report["next"]
         if bad_starter.strip():
             assert bad_starter.strip() not in report["next"]
+
+
+def test_uv_version_probe_is_cached_across_resolution_and_failure_tip(tmp_path: Path) -> None:
+    """``uv --version`` must not be re-probed once resolution already determined it."""
+
+    # 1. Existing recent uv probed during resolution -> failure tip reuses cached version.
+    recent_runner = UvVersionRunner("0.13.7")
+    recent_host = FakeHost(
+        uv="/usr/bin/uv",
+        platform_key="darwin-arm64",
+        run=recent_runner,
+        probe=lambda _exe: None,
+    )
+    recent_result = provision(tmp_path, _spec(), _host=recent_host)
+    assert recent_result["ok"] is False
+    assert "tip" not in recent_result
+    assert sum(1 for call in recent_runner.calls if call[0][1:] == ["--version"]) == 1
+
+    # 2. Old uv replaced by pinned download -> failure after download does not probe downloaded uv.
+    archive = _make_tar_gz([("uv-aarch64-apple-darwin/uv", b"fresh-uv", 0)])
+    digest = hashlib.sha256(archive).hexdigest()
+    replace_runner = UvVersionRunner("0.11.27")
+    replace_host = FakeHost(
+        uv="/old/uv",
+        is_windows=False,
+        platform_key="darwin-arm64",
+        uv_manifest={"darwin-arm64": ("uv-aarch64-apple-darwin.tar.gz", digest)},
+        download_fn=lambda _url, _t: archive,
+        run=replace_runner,
+        probe=lambda _exe: None,
+    )
+    replace_result = provision(tmp_path, _spec(), _host=replace_host)
+    assert replace_result["ok"] is False
+    assert "tip" not in replace_result
+    version_probes = [call[0] for call in replace_runner.calls if call[0][1:] == ["--version"]]
+    assert version_probes == [["/old/uv", "--version"]]
+
+    # 3. Pre-probed version cached by find_uv -> failure tip uses it with zero extra probes.
+    cached_runner = UvVersionRunner("0.11.27")
+    cached_host = FakeHost(
+        uv="/old/uv",
+        uv_version=(0, 11, 27),
+        platform_key=None,
+        run=cached_runner,
+        probe=lambda _exe: None,
+    )
+    cached_result = provision(tmp_path, _spec(), _host=cached_host)
+    assert cached_result["ok"] is False
+    assert "0.11.27" in cached_result["tip"]
+    assert not any(call[0][1:] == ["--version"] for call in cached_runner.calls)
+
+
+def test_host_overrides_platform_key_remains_truthful_when_uv_is_pinned(tmp_path: Path) -> None:
+    """Caller-pinned ``uv=`` must suppress download without lying about ``platform_key()``."""
+
+    base = FakeHost(
+        platform_key="darwin-arm64",
+        download_fn=lambda *_args: pytest.fail("download must not run when caller pinned uv="),
+        probe=lambda _exe: None,
+    )
+    overridden = core._HostOverrides(base, uv="/fake/uv")
+    assert overridden.platform_key() == "darwin-arm64"
+
+    runner = UvVersionRunner("0.11.27")
+    result = provision(tmp_path, _spec(), uv="/fake/uv", run=runner, _host=base)
+    assert result["ok"] is False
+    assert result["reason"] == "provision_failed"
+    assert "0.11.27" in result["tip"]
+
+
+def test_handoff_token_is_popped_before_continuation_runs(tmp_path: Path) -> None:
+    """``_MCP_BOOTSTRAP_HANDED_OFF`` must be gone before ``continuation`` runs."""
+
+    observed_handoff: list[str | None] = []
+    observed_interpreter: list[str | None] = []
+
+    spec = _spec()
+    python = _fake_venv(tmp_path, spec)
+    host = FakeHost(
+        env={spec.env_var: str(python), core._HANDOFF_ENV_VAR: spec.env_var},
+        executable=str(python),
+        current=(3, 15, 2),
+    )
+
+    def main(args: list[str]) -> int:
+        assert args == ["--python=/not-a-flag"]
+        observed_handoff.append(host.env.get(core._HANDOFF_ENV_VAR))
+        observed_interpreter.append(host.env.get(spec.env_var))
+        return 0
+
+    code = bootstrap(["--python=/not-a-flag"], tmp_path, spec, main_fn=main, _host=host)
+
+    assert code == 0
+    assert observed_handoff == [None]
+    assert observed_interpreter == [str(python)]
+    assert core._HANDOFF_ENV_VAR not in host.env
+
+
+def test_handoff_leaves_unrelated_app_reentry_token_intact(tmp_path: Path) -> None:
+    """A re-entry token belonging to another app must neither be popped nor skip flag parsing."""
+
+    spec = _spec(env_var="APP_A_INTERPRETER")
+    host = FakeHost(
+        env={core._HANDOFF_ENV_VAR: "OTHER_APP_INTERPRETER"},
+        current=(3, 11, 13),
+    )
+
+    code = bootstrap(["--python"], tmp_path, spec, _host=host)
+
+    assert code == 2
+    assert host.reports[0]["reason"] == "python_flag_missing"
+    assert host.env[core._HANDOFF_ENV_VAR] == "OTHER_APP_INTERPRETER"

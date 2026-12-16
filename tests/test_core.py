@@ -320,34 +320,43 @@ def test_find_uv_prefers_project_bin_and_min_version(
     assert find_uv(project) == str(good_uv)
     # With min_version=None, returns the first candidate without probing.
     assert find_uv(project, min_version=None) == str(old_uv)
-    # When no candidate meets min_version, falls back to the first candidate.
+    # When no candidate meets min_version, falls back to the first candidate and caches its version.
+    good_uv.write_text("#!/bin/sh\necho 'uv 0.10.0'\n", encoding="utf-8")
+    good_uv.chmod(0o755)
+    discovered = core._discover_uv(
+        project,
+        ".uv-bin",
+        min_version=core.UV_MIN_FOR_PIN,
+        run=core.run_command,
+        env=dict(os.environ),
+        is_windows=False,
+    )
+    assert discovered == core._ResolvedUv(path=str(old_uv), version=(0, 11, 27), version_known=True)
     good_uv.unlink()
     assert find_uv(project) == str(old_uv)
 
 
 @pytest.mark.parametrize(
-    ("plat", "machine", "expected"),
+    ("plat", "machine", "is_linux_glibc", "expected"),
     [
-        ("darwin", "arm64", "darwin-arm64"),
-        ("darwin", "x86_64", "darwin-x86_64"),
-        ("darwin", "ppc", None),
-        ("linux", "x86_64", "linux-x86_64"),
-        ("linux", "aarch64", "linux-aarch64"),
-        ("linux", "armv7l", None),
-        ("win32", "AMD64", "windows-x86_64"),
-        ("win32", "ARM64", "windows-arm64"),
-        ("win32", "x86", None),
-        ("freebsd14", "amd64", None),
+        ("darwin", "arm64", False, "darwin-arm64"),
+        ("darwin", "x86_64", False, "darwin-x86_64"),
+        ("darwin", "ppc", False, None),
+        ("linux", "x86_64", True, "linux-x86_64"),
+        ("linux", "aarch64", True, "linux-aarch64"),
+        ("linux", "x86_64", False, None),
+        ("linux", "aarch64", False, None),
+        ("linux", "armv7l", True, None),
+        ("win32", "AMD64", False, "windows-x86_64"),
+        ("win32", "ARM64", False, "windows-arm64"),
+        ("win32", "x86", False, None),
+        ("freebsd14", "amd64", False, None),
     ],
 )
-def test_current_platform_key_maps_supported_hosts(
-    monkeypatch: pytest.MonkeyPatch, plat: str, machine: str, expected: str | None
+def test_platform_key_for_maps_supported_hosts(
+    plat: str, machine: str, is_linux_glibc: bool, expected: str | None
 ) -> None:
-    monkeypatch.setattr(sys, "platform", plat)
-    monkeypatch.setattr(core.platform, "machine", lambda: machine)
-    monkeypatch.setattr(core.os, "confstr", lambda _name: "glibc 2.39", raising=False)
-    monkeypatch.setattr(core.platform, "libc_ver", lambda: ("glibc", "2.39"))
-    assert core._current_platform_key() == expected
+    assert core._platform_key_for(plat, machine, is_linux_glibc=is_linux_glibc) == expected
 
 
 def test_is_linux_glibc_uses_confstr_and_falls_back_to_libc_ver(
@@ -374,8 +383,44 @@ def test_is_linux_glibc_uses_confstr_and_falls_back_to_libc_ver(
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(core.platform, "machine", lambda: "x86_64")
     assert core._current_platform_key() is None
-    monkeypatch.setattr(core.platform, "machine", lambda: "aarch64")
-    assert core._current_platform_key() is None
+
+
+def test_parse_args_is_pure_and_handles_bootstrap_flags() -> None:
+    spec = BootstrapSpec(app="example-mcp")
+
+    parsed = core._parse_args(["--install-python", "--python", "/opt/py", "--verbose"], spec)
+    assert isinstance(parsed, core._ParsedArgs)
+    assert parsed == core._ParsedArgs(cleaned=["--verbose"], override="/opt/py", consent=True)
+
+    equals = core._parse_args(["--python=/opt/py315", "serve"], spec)
+    assert equals == core._ParsedArgs(cleaned=["serve"], override="/opt/py315", consent=False)
+
+    passthrough = core._parse_args(["--", "--python=/evil", "--install-python"], spec)
+    assert passthrough == core._ParsedArgs(
+        cleaned=["--python=/evil", "--install-python"], override=None, consent=False
+    )
+
+    missing = core._parse_args(["--python"], spec)
+    assert isinstance(missing, core._Outcome)
+    assert missing.code == 2
+    assert missing.payload["reason"] == "python_flag_missing"
+
+
+def test_verify_command_shares_isolated_flags_for_standalone_and_fused_checks() -> None:
+    spec = BootstrapSpec(app="example-mcp", verify_import="example_mcp")
+    python = Path("/opt/python")
+
+    standalone = core._verify_command(python, spec)
+    fused = core._verify_command(python, spec, emit_version=True)
+
+    assert standalone is not None
+    assert fused is not None
+    assert standalone[:4] == [str(python), "-I", "-P", "-c"]
+    assert fused[:4] == [str(python), "-I", "-P", "-c"]
+    assert "importlib.import_module('example_mcp')" in standalone[4]
+    assert "importlib.import_module('example_mcp')" in fused[4]
+    assert "sys.version" in fused[4]
+    assert core._verify_command(python, BootstrapSpec(app="example-mcp")) is None
 
 
 def test_download_https_rejects_non_https_and_oversized_responses(
