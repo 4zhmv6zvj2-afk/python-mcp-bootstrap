@@ -29,8 +29,20 @@ UV_SHA256_LINUX_AARCH64="71279f8d3c67241e807b9d8db872d1bf541579fb9f08b7d1eb16821
 UV_INSTALL_TIP="uv is not installed. Install it from the official instructions, then re-run with --install-python: https://docs.astral.sh/uv/getting-started/installation/"
 CARD="Set up needs a project-local Python ${PIN} on this computer (one-time download). Your system Python is not changed; a mismatched .venv is moved aside. Continue?"
 
-SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-ROOT="${MCP_BOOTSTRAP_ROOT:-$SCRIPT_DIR}"
+if [ -n "${MCP_BOOTSTRAP_ROOT:-}" ]; then
+    ROOT="$MCP_BOOTSTRAP_ROOT"
+else
+    case "$0" in
+        */*)
+            _script_dir="${0%/*}"
+            [ -n "$_script_dir" ] || _script_dir="/"
+            ;;
+        *)
+            _script_dir="."
+            ;;
+    esac
+    ROOT=$(CDPATH='' cd -- "$_script_dir" && pwd)
+fi
 TMP_WORKDIR=""
 
 cleanup() {
@@ -244,19 +256,43 @@ validate_project_relpath "PYTHON_DIR" "$PYTHON_DIR"
 validate_project_relpath "UV_BIN_DIR" "$UV_BIN_DIR"
 
 # Parse final X[.Y[.Z]] version strings; reject pre-releases (rc/a/b/dev).
-parse_final_version() {
-    raw=$(printf '%s' "$1" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+parse_final_version_var() {
+    PARSED_VER=""
+    raw="$1"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
     case "$raw" in
         [Pp][Yy][Tt][Hh][Oo][Nn]*)
-            raw=$(printf '%s' "$raw" | sed -e 's/^[Pp][Yy][Tt][Hh][Oo][Nn][[:space:]]*//')
+            raw="${raw#??????}"
+            raw="${raw#"${raw%%[![:space:]]*}"}"
             ;;
     esac
     [ -n "$raw" ] || return 1
-    core_part=$(printf '%s' "$raw" | sed -n 's/^\([0-9][0-9]*\(\.[0-9][0-9]*\)\{0,2\}\)\(.*\)$/\1/p')
-    suffix_part=$(printf '%s' "$raw" | sed -n 's/^\([0-9][0-9]*\(\.[0-9][0-9]*\)\{0,2\}\)\(.*\)$/\3/p')
-    [ -n "$core_part" ] || return 1
-    if [ -n "$suffix_part" ]; then
-        case "$suffix_part" in
+
+    _rest="$raw"
+    _major="${_rest%%[!0-9]*}"
+    [ -n "$_major" ] || return 1
+    _rest="${_rest#"$_major"}"
+
+    _minor="0"
+    _patch="0"
+    case "$_rest" in
+        .[0-9]*)
+            _rest="${_rest#.}"
+            _minor="${_rest%%[!0-9]*}"
+            _rest="${_rest#"$_minor"}"
+            case "$_rest" in
+                .[0-9]*)
+                    _rest="${_rest#.}"
+                    _patch="${_rest%%[!0-9]*}"
+                    _rest="${_rest#"$_patch"}"
+                    ;;
+            esac
+            ;;
+    esac
+
+    if [ -n "$_rest" ]; then
+        case "$_rest" in
             +*|.post*)
                 ;;
             *)
@@ -264,17 +300,9 @@ parse_final_version() {
                 ;;
         esac
     fi
-    old_ifs="$IFS"
-    IFS='.'
-    set -f
-    # shellcheck disable=SC2086
-    set -- $core_part
-    set +f
-    IFS="$old_ifs"
-    major="${1:-0}"
-    minor="${2:-0}"
-    patch="${3:-0}"
-    printf '%s.%s.%s\n' "$major" "$minor" "$patch"
+
+    PARSED_VER="$_major.$_minor.$_patch"
+    return 0
 }
 
 ver_ge() {
@@ -302,22 +330,39 @@ ver_ge() {
     [ "$a3" -ge "$b3" ]
 }
 
-REQUIRED_NORM=$(parse_final_version "$REQUIRED" || printf '3.12.0')
-UV_MIN_NORM=$(parse_final_version "$UV_MIN_FOR_PIN" || printf '0.13.0')
+if parse_final_version_var "$REQUIRED"; then
+    REQUIRED_NORM="$PARSED_VER"
+else
+    REQUIRED_NORM="3.12.0"
+fi
 
 # macOS Xcode-popup guard: never invoke /usr/bin/python3 unless xcode-select -p exits 0.
-UNAME_S=$(uname -s 2>/dev/null || printf '')
-UNAME_M=$(uname -m 2>/dev/null || printf '')
-IS_DARWIN=0
-XCODE_CLT_OK=1
-if [ "$UNAME_S" = "Darwin" ]; then
-    IS_DARWIN=1
-    if xcode-select -p >/dev/null 2>&1; then
-        XCODE_CLT_OK=1
-    else
-        XCODE_CLT_OK=0
+UNAME_S=""
+UNAME_M=""
+IS_DARWIN=""
+XCODE_CLT_OK=""
+
+ensure_uname_s() {
+    if [ -z "$IS_DARWIN" ]; then
+        UNAME_S=$(uname -s 2>/dev/null || printf '')
+        if [ "$UNAME_S" = "Darwin" ]; then
+            IS_DARWIN=1
+        else
+            IS_DARWIN=0
+        fi
     fi
-fi
+}
+
+check_xcode_clt() {
+    if [ -z "$XCODE_CLT_OK" ]; then
+        if xcode-select -p >/dev/null 2>&1; then
+            XCODE_CLT_OK=1
+        else
+            XCODE_CLT_OK=0
+        fi
+    fi
+    [ "$XCODE_CLT_OK" -eq 1 ]
+}
 
 is_xcode_stub_path() {
     case "$1" in
@@ -328,12 +373,23 @@ is_xcode_stub_path() {
     return 1
 }
 
+blocked_unless_clt() {
+    if check_xcode_clt; then
+        return 1
+    fi
+    return 0
+}
+
 is_blocked_xcode_stub() {
     cand="$1"
+    ensure_uname_s
     [ "$IS_DARWIN" -eq 1 ] || return 1
-    [ "$XCODE_CLT_OK" -eq 0 ] || return 1
+    if [ "$XCODE_CLT_OK" = "1" ]; then
+        return 1
+    fi
     if is_xcode_stub_path "$cand"; then
-        return 0
+        blocked_unless_clt
+        return $?
     fi
     cur="$cand"
     hops=0
@@ -349,32 +405,45 @@ is_blocked_xcode_stub() {
                 base="$cur"
                 ;;
         esac
-        canon_dir=$(CDPATH='' cd -- "$parent" 2>/dev/null && pwd -P) || return 0
+        if ! canon_dir=$(CDPATH='' cd -- "$parent" 2>/dev/null && pwd -P); then
+            blocked_unless_clt
+            return $?
+        fi
         if [ "$canon_dir" = "/" ]; then
             canon="/$base"
         else
             canon="$canon_dir/$base"
         fi
         if is_xcode_stub_path "$canon"; then
-            return 0
+            blocked_unless_clt
+            return $?
         fi
         [ -L "$canon" ] || return 1
-        command -v readlink >/dev/null 2>&1 || return 0
-        target=$(readlink "$canon" 2>/dev/null) || return 0
+        if ! command -v readlink >/dev/null 2>&1; then
+            blocked_unless_clt
+            return $?
+        fi
+        if ! target=$(readlink "$canon" 2>/dev/null); then
+            blocked_unless_clt
+            return $?
+        fi
         case "$target" in
             /*) cur="$target" ;;
             *) cur="$canon_dir/$target" ;;
         esac
         if is_xcode_stub_path "$cur"; then
-            return 0
+            blocked_unless_clt
+            return $?
         fi
         hops=$((hops + 1))
     done
     # Treat symlink loops as blocked stubs on Darwin without Xcode CLT.
-    return 0
+    blocked_unless_clt
+    return $?
 }
 
-probe_python_version() {
+probe_python_version_var() {
+    PROBED_PY_VER=""
     py="$1"
     [ -f "$py" ] && [ -x "$py" ] || return 1
     if is_blocked_xcode_stub "$py"; then
@@ -382,16 +451,19 @@ probe_python_version() {
     fi
     raw=$("$py" -c 'import sys; print(sys.version.split()[0])' 2>/dev/null || true)
     [ -n "$raw" ] || return 1
-    parse_final_version "$raw"
+    parse_final_version_var "$raw" || return 1
+    PROBED_PY_VER="$PARSED_VER"
+    return 0
 }
 
-probe_uv_version() {
+probe_uv_version_var() {
+    PROBED_UV_VER=""
     uv_exe="$1"
     [ -f "$uv_exe" ] && [ -x "$uv_exe" ] || return 1
     raw=$("$uv_exe" --version 2>/dev/null || true)
-    ver=$(printf '%s' "$raw" | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)
-    [ -n "$ver" ] || return 1
-    printf '%s\n' "$ver"
+    PROBED_UV_VER=$(printf '%s' "$raw" | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)
+    [ -n "$PROBED_UV_VER" ] || return 1
+    return 0
 }
 
 # Scan CLI flags without mutating "$@" so all flags forward cleanly.
@@ -454,7 +526,8 @@ if [ -n "$PYTHON_OVERRIDE" ]; then
         emit_consent_report "python_too_old" "" "true"
         exit 3
     fi
-    if override_ver=$(probe_python_version "$PYTHON_OVERRIDE"); then
+    if probe_python_version_var "$PYTHON_OVERRIDE"; then
+        override_ver="$PROBED_PY_VER"
         if ver_ge "$override_ver" "$REQUIRED_NORM"; then
             handoff_python "$PYTHON_OVERRIDE" "$@"
         fi
@@ -468,7 +541,8 @@ fi
 # 1. Existing project .venv Python (>= REQUIRED).
 FOUND_PYTHON_VER=""
 VENV_PY="$ROOT/$VENV_DIR/bin/python"
-if venv_ver=$(probe_python_version "$VENV_PY"); then
+if probe_python_version_var "$VENV_PY"; then
+    venv_ver="$PROBED_PY_VER"
     if ver_ge "$venv_ver" "$REQUIRED_NORM"; then
         handoff_python "$VENV_PY" "$@"
     fi
@@ -476,16 +550,29 @@ if venv_ver=$(probe_python_version "$VENV_PY"); then
 fi
 
 # 2. Existing uv in .uv-bin/, PATH, ~/.local/bin, ~/.cargo/bin (>= UV_MIN_FOR_PIN).
+_NL='
+'
+if parse_final_version_var "$UV_MIN_FOR_PIN"; then
+    UV_MIN_NORM="$PARSED_VER"
+else
+    UV_MIN_NORM="0.13.0"
+fi
 GOOD_UV=""
 OLD_UV=""
+SEEN_UV_DIRS=":"
+SEEN_UVS="$_NL"
+
 check_uv_candidate() {
     cand="$1"
+    [ -z "$GOOD_UV" ] || return 0
+    case "$SEEN_UVS" in
+        *"${_NL}${cand}${_NL}"*) return 0 ;;
+    esac
+    SEEN_UVS="${SEEN_UVS}${cand}${_NL}"
     [ -f "$cand" ] && [ -x "$cand" ] || return 0
-    if uver=$(probe_uv_version "$cand"); then
-        if ver_ge "$uver" "$UV_MIN_NORM"; then
-            if [ -z "$GOOD_UV" ]; then
-                GOOD_UV="$cand"
-            fi
+    if probe_uv_version_var "$cand"; then
+        if ver_ge "$PROBED_UV_VER" "$UV_MIN_NORM"; then
+            GOOD_UV="$cand"
         elif [ -z "$OLD_UV" ]; then
             OLD_UV="$cand"
         fi
@@ -493,18 +580,27 @@ check_uv_candidate() {
 }
 
 check_uv_candidate "$ROOT/$UV_BIN_DIR/uv"
-if [ -n "${PATH:-}" ]; then
+if [ -z "$GOOD_UV" ] && [ -n "${PATH:-}" ]; then
     old_ifs="$IFS"
     IFS=':'
     set -f
     for dir in $PATH; do
         [ -n "$dir" ] || dir="."
+        case "$dir" in
+            ?*/) dir="${dir%/}" ;;
+        esac
+        case "$SEEN_UV_DIRS" in
+            *":$dir:"*) continue ;;
+        esac
+        SEEN_UV_DIRS="${SEEN_UV_DIRS}${dir}:"
+        [ -d "$dir" ] || continue
         check_uv_candidate "$dir/uv"
+        [ -z "$GOOD_UV" ] || break
     done
     set +f
     IFS="$old_ifs"
 fi
-if [ -n "${HOME:-}" ]; then
+if [ -z "$GOOD_UV" ] && [ -n "${HOME:-}" ]; then
     check_uv_candidate "$HOME/.local/bin/uv"
     check_uv_candidate "$HOME/.cargo/bin/uv"
 fi
@@ -517,7 +613,8 @@ if [ -n "$GOOD_UV" ]; then
         "$GOOD_UV" python find --no-project --managed-python --no-python-downloads ">=$REQUIRED" 2>/dev/null || true
     )
     if [ -n "$managed_py" ]; then
-        if managed_ver=$(probe_python_version "$managed_py"); then
+        if probe_python_version_var "$managed_py"; then
+            managed_ver="$PROBED_PY_VER"
             if ver_ge "$managed_ver" "$REQUIRED_NORM"; then
                 handoff_python "$managed_py" "$@"
             fi
@@ -526,10 +623,18 @@ if [ -n "$GOOD_UV" ]; then
 fi
 
 # 3. Existing usable Python >= REQUIRED (/opt/homebrew/bin, /usr/local/bin, PATH).
+SEEN_PY_DIRS=":"
+SEEN_PYS="$_NL"
+
 check_python_candidate() {
     cand="$1"
     shift
-    if py_ver=$(probe_python_version "$cand"); then
+    case "$SEEN_PYS" in
+        *"${_NL}${cand}${_NL}"*) return 0 ;;
+    esac
+    SEEN_PYS="${SEEN_PYS}${cand}${_NL}"
+    if probe_python_version_var "$cand"; then
+        py_ver="$PROBED_PY_VER"
         if ver_ge "$py_ver" "$REQUIRED_NORM"; then
             handoff_python "$cand" "$@"
         fi
@@ -550,6 +655,14 @@ if [ -n "${PATH:-}" ]; then
     set -f
     for dir in $PATH; do
         [ -n "$dir" ] || dir="."
+        case "$dir" in
+            ?*/) dir="${dir%/}" ;;
+        esac
+        case "$SEEN_PY_DIRS" in
+            *":$dir:"*) continue ;;
+        esac
+        SEEN_PY_DIRS="${SEEN_PY_DIRS}${dir}:"
+        [ -d "$dir" ] || continue
         check_python_candidate "$dir/python3" "$@"
         check_python_candidate "$dir/python" "$@"
     done
@@ -632,6 +745,8 @@ if [ -z "$GOOD_UV" ]; then
             ;;
     esac
 
+    ensure_uname_s
+    UNAME_M=$(uname -m 2>/dev/null || printf '')
     if ! resolve_uv_archive; then
         emit_error_report "provision_failed" "unsupported OS/architecture for pinned uv download: ${UNAME_S}/${UNAME_M}"
         exit 5

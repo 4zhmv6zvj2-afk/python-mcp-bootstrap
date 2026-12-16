@@ -35,6 +35,12 @@ Zero-Python and zero-`uv` bootstrap support with Python-free starter scripts (`b
 - Updated `docs/contract.md`, `docs/integration.md`, `THREAT-MODEL.md`,
   `README.md`, `SECURITY.md`, and `GLOSSARY.md` to document starter scripts,
   `uv_bin_dir`, `download_uv`, and three-file vendoring.
+- Reduced warm startup and discovery latency across `core.py`, `bootstrap.sh`,
+  and `bootstrap.ps1`: lazy-loaded provisioning/archive/network stdlib modules
+  and redaction regexes in `core.py`, switched `interpreter_version()` to
+  `python -V`, fused interpreter version probing with isolated `-I -P` import
+  verification into a single check, and eliminated redundant startup forks and
+  duplicate `PATH`/candidate checks in the starter scripts.
 
 ## 0.3.4 — 2026-12-13
 

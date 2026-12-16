@@ -33,9 +33,12 @@ $UV_SHA256 = @{
 $UV_INSTALL_TIP = "uv is not installed. Install it from the official instructions, then re-run with --install-python: https://docs.astral.sh/uv/getting-started/installation/"
 $CARD = "Set up needs a project-local Python $PIN on this computer (one-time download). Your system Python is not changed; a mismatched .venv is moved aside. Continue?"
 
-$ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $RootEnv = [Environment]::GetEnvironmentVariable("MCP_BOOTSTRAP_ROOT")
-$ROOT = if (-not [string]::IsNullOrWhiteSpace($RootEnv)) { $RootEnv } else { $ScriptDir }
+if (-not [string]::IsNullOrWhiteSpace($RootEnv)) {
+    $ROOT = $RootEnv
+} else {
+    $ROOT = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+}
 
 function Write-JsonReport([hashtable]$Payload) {
     $json = $Payload | ConvertTo-Json -Depth 4
@@ -158,8 +161,6 @@ function Test-VerGe([int[]]$A, [int[]]$B) {
 
 $RequiredTuple = Parse-FinalVersion $REQUIRED
 if ($null -eq $RequiredTuple) { $RequiredTuple = @(3, 12, 0) }
-$UvMinTuple = Parse-FinalVersion $UV_MIN_FOR_PIN
-if ($null -eq $UvMinTuple) { $UvMinTuple = @(0, 13, 0) }
 
 function Test-WindowsStoreStub([string]$ExePath) {
     if ([string]::IsNullOrWhiteSpace($ExePath)) { return $true }
@@ -297,32 +298,50 @@ if ($null -ne $venvVer) {
 }
 
 # 2. Existing uv in .uv-bin\, PATH, ~/.local/bin, ~/.cargo/bin, %LOCALAPPDATA%\uv, WinGet Links (>= UV_MIN_FOR_PIN).
-$UvCandidates = New-Object System.Collections.Generic.List[string]
-$UvCandidates.Add((Join-Path (Join-Path $ROOT $UV_BIN_DIR) "uv.exe"))
-$cmdUv = Get-Command "uv" -ErrorAction SilentlyContinue
-if ($null -ne $cmdUv -and -not [string]::IsNullOrWhiteSpace($cmdUv.Source)) {
-    $UvCandidates.Add($cmdUv.Source)
-}
-$UserProfile = [Environment]::GetFolderPath("UserProfile")
-if (-not [string]::IsNullOrWhiteSpace($UserProfile)) {
-    $UvCandidates.Add((Join-Path $UserProfile ".local\bin\uv.exe"))
-    $UvCandidates.Add((Join-Path $UserProfile ".cargo\bin\uv.exe"))
-}
-$LocalAppData = [Environment]::GetEnvironmentVariable("LOCALAPPDATA")
-if (-not [string]::IsNullOrWhiteSpace($LocalAppData)) {
-    $UvCandidates.Add((Join-Path $LocalAppData "uv\uv.exe"))
-    $UvCandidates.Add((Join-Path $LocalAppData "Microsoft\WinGet\Links\uv.exe"))
-}
+$UvMinTuple = Parse-FinalVersion $UV_MIN_FOR_PIN
+if ($null -eq $UvMinTuple) { $UvMinTuple = @(0, 13, 0) }
 
 $GoodUv = $null
-foreach ($cand in $UvCandidates) {
-    if ([string]::IsNullOrWhiteSpace($cand) -or -not (Test-Path -LiteralPath $cand -PathType Leaf)) {
-        continue
-    }
-    $uver = Probe-UvVersion $cand
+$SeenUv = @{}
+$LocalUv = Join-Path (Join-Path $ROOT $UV_BIN_DIR) "uv.exe"
+$SeenUv[$LocalUv] = $true
+if (Test-Path -LiteralPath $LocalUv -PathType Leaf) {
+    $uver = Probe-UvVersion $LocalUv
     if ($null -ne $uver -and (Test-VerGe $uver $UvMinTuple)) {
-        $GoodUv = $cand
-        break
+        $GoodUv = $LocalUv
+    }
+}
+
+if ($null -eq $GoodUv) {
+    $UvCandidates = New-Object System.Collections.Generic.List[string]
+    $cmdUv = Get-Command "uv" -ErrorAction SilentlyContinue
+    if ($null -ne $cmdUv -and -not [string]::IsNullOrWhiteSpace($cmdUv.Source)) {
+        $UvCandidates.Add($cmdUv.Source)
+    }
+    $UserProfile = [Environment]::GetFolderPath("UserProfile")
+    if (-not [string]::IsNullOrWhiteSpace($UserProfile)) {
+        $UvCandidates.Add((Join-Path $UserProfile ".local\bin\uv.exe"))
+        $UvCandidates.Add((Join-Path $UserProfile ".cargo\bin\uv.exe"))
+    }
+    $LocalAppData = [Environment]::GetEnvironmentVariable("LOCALAPPDATA")
+    if (-not [string]::IsNullOrWhiteSpace($LocalAppData)) {
+        $UvCandidates.Add((Join-Path $LocalAppData "uv\uv.exe"))
+        $UvCandidates.Add((Join-Path $LocalAppData "Microsoft\WinGet\Links\uv.exe"))
+    }
+
+    foreach ($cand in $UvCandidates) {
+        if ([string]::IsNullOrWhiteSpace($cand) -or $SeenUv.ContainsKey($cand)) {
+            continue
+        }
+        $SeenUv[$cand] = $true
+        if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) {
+            continue
+        }
+        $uver = Probe-UvVersion $cand
+        if ($null -ne $uver -and (Test-VerGe $uver $UvMinTuple)) {
+            $GoodUv = $cand
+            break
+        }
     }
 }
 
@@ -351,19 +370,30 @@ if ($null -ne $GoodUv) {
 }
 
 # 3. Existing usable Python >= REQUIRED (py -3, python3, python on PATH).
+$SeenPys = @{}
 
 $pyLauncher = Get-Command "py" -ErrorAction SilentlyContinue
 if ($null -ne $pyLauncher -and -not [string]::IsNullOrWhiteSpace($pyLauncher.Source)) {
     try {
-        $py3Path = (& $pyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($py3Path)) {
-            $pVer = Probe-PythonVersion $py3Path
-            if ($null -ne $pVer) {
-                if (Test-VerGe $pVer $RequiredTuple) {
-                    Invoke-PythonHandoff $py3Path
-                }
-                if ($null -eq $FoundPythonVer) {
-                    $FoundPythonVer = Format-Ver $pVer
+        $py3Out = (& $pyLauncher.Source -3 -c "import sys; print(sys.version.split()[0]); print(sys.executable)" 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($py3Out)) {
+            $py3Lines = $py3Out -split "\r?\n"
+            if ($py3Lines.Count -ge 2) {
+                $py3VerRaw = $py3Lines[0].Trim()
+                $py3Path = $py3Lines[1].Trim()
+                if (-not [string]::IsNullOrWhiteSpace($py3Path)) {
+                    $SeenPys[$py3Path] = $true
+                    if (-not (Test-WindowsStoreStub $py3Path) -and (Test-Path -LiteralPath $py3Path -PathType Leaf)) {
+                        $pVer = Parse-FinalVersion $py3VerRaw
+                        if ($null -ne $pVer) {
+                            if (Test-VerGe $pVer $RequiredTuple) {
+                                Invoke-PythonHandoff $py3Path
+                            }
+                            if ($null -eq $FoundPythonVer) {
+                                $FoundPythonVer = Format-Ver $pVer
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -372,10 +402,20 @@ if ($null -ne $pyLauncher -and -not [string]::IsNullOrWhiteSpace($pyLauncher.Sou
     }
 }
 
-$PathEntries = ($env:PATH -split ";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-foreach ($dir in $PathEntries) {
+$SeenPathDirs = @{}
+foreach ($rawDir in ($env:PATH -split ";")) {
+    if ([string]::IsNullOrWhiteSpace($rawDir)) { continue }
+    $dir = $rawDir.Trim()
+    if ($dir -notmatch '^[A-Za-z]:[\\/]$' -and $dir -ne "/" -and $dir -ne "\") {
+        $dir = $dir.TrimEnd("\", "/")
+    }
+    if ([string]::IsNullOrEmpty($dir) -or $SeenPathDirs.ContainsKey($dir)) { continue }
+    $SeenPathDirs[$dir] = $true
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
     foreach ($exeName in @("python3.exe", "python.exe")) {
         $cand = Join-Path $dir $exeName
+        if ($SeenPys.ContainsKey($cand)) { continue }
+        $SeenPys[$cand] = $true
         $pVer = Probe-PythonVersion $cand
         if ($null -ne $pVer) {
             if (Test-VerGe $pVer $RequiredTuple) {
