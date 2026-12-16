@@ -2,10 +2,10 @@
 """Check release invariants before tagging or publishing.
 
 The check is offline and read-only.  It verifies the dynamic version
-configuration, metadata, the changelog, release notes, Python compatibility,
-tag/version and annotated-tag agreement when ``--tag`` is given, GitHub release
-assets when ``gh`` is available, the checksum of a ``--dist`` directory when
-one is given, and tracked-file hygiene.
+configuration, metadata, Starter Script sync with ``core.py``, the changelog,
+release notes, Python compatibility, tag/version and annotated-tag agreement
+when ``--tag`` is given, GitHub release assets when ``gh`` is available, the
+checksum of a ``--dist`` directory when one is given, and tracked-file hygiene.
 """
 
 from __future__ import annotations
@@ -27,6 +27,83 @@ from typing import Any, Protocol
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_PATTERNS = ("/Volumes/", "/Users/", "gho_", "github_pat_")
+_CORE_CONSTANT_NAMES = frozenset(
+    {
+        "PIN",
+        "REQUIRED",
+        "UV_VERSION",
+        "UV_MIN_FOR_PIN",
+        "UV_DOWNLOAD_BASE",
+        "UV_SHA256",
+        "_SH_NEXT_COMMAND",
+        "_PS1_NEXT_COMMAND",
+    }
+)
+_REQUIRED_CORE_SYNC_KEYS = (
+    "PIN",
+    "REQUIRED",
+    "UV_VERSION",
+    "UV_MIN_FOR_PIN",
+    "UV_DOWNLOAD_BASE",
+    "UV_SHA256",
+    "_SH_NEXT_COMMAND",
+    "_PS1_NEXT_COMMAND",
+)
+_SH_PLATFORMS = {
+    "darwin-arm64": "DARWIN_ARM64",
+    "darwin-x86_64": "DARWIN_X86_64",
+    "linux-x86_64": "LINUX_X86_64",
+    "linux-aarch64": "LINUX_AARCH64",
+}
+_PS1_PLATFORMS = ("windows-x86_64", "windows-arm64")
+
+
+def _as_version_tuple(value: object) -> tuple[int, int, int] | None:
+    if (
+        isinstance(value, tuple)
+        and len(value) == 3
+        and all(isinstance(part, int) and not isinstance(part, bool) for part in value)
+    ):
+        return (value[0], value[1], value[2])
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _CoreConstants:
+    """Single-source AST reader for top-level literal constants in ``core.py``."""
+
+    source: str
+    values: dict[str, Any]
+
+    @classmethod
+    def load(cls, core_path: Path) -> _CoreConstants | None:
+        try:
+            source = core_path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(core_path))
+        except (OSError, SyntaxError):
+            return None
+
+        values: dict[str, Any] = {}
+        for node in tree.body:
+            name: str | None = None
+            value_node: ast.expr | None = None
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                name = node.targets[0].id
+                value_node = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                name = node.target.id
+                value_node = node.value
+            if name not in _CORE_CONSTANT_NAMES or value_node is None:
+                continue
+            try:
+                values[name] = ast.literal_eval(value_node)
+            except (ValueError, SyntaxError):
+                continue
+        return cls(source=source, values=values)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,55 +116,29 @@ class VersionPolicy:
     syntax_error: str | None = None
 
     @classmethod
-    def from_core(cls, core_path: Path) -> VersionPolicy | None:
-        """Read ``PIN``, ``REQUIRED``, and floor syntax compatibility once."""
-
-        try:
-            source = core_path.read_text(encoding="utf-8")
-            tree = ast.parse(source, filename=str(core_path))
-        except (OSError, SyntaxError):
+    def _from_constants(cls, core_path: Path, parsed: _CoreConstants) -> VersionPolicy | None:
+        pin = parsed.values.get("PIN")
+        required = _as_version_tuple(parsed.values.get("REQUIRED"))
+        if not isinstance(pin, str) or required is None:
             return None
 
-        pin: str | None = None
-        required_parts: list[int] | None = None
-        for node in tree.body:
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id == "PIN"
-                and isinstance(node.value, ast.Constant)
-                and isinstance(node.value.value, str)
-            ):
-                pin = node.value.value
-            if (
-                isinstance(node, ast.AnnAssign)
-                and isinstance(node.target, ast.Name)
-                and node.target.id == "REQUIRED"
-                and isinstance(node.value, ast.Tuple)
-                and len(node.value.elts) == 3
-            ):
-                parts: list[int] = []
-                for element in node.value.elts:
-                    if not isinstance(element, ast.Constant) or not isinstance(element.value, int):
-                        parts = []
-                        break
-                    parts.append(element.value)
-                if len(parts) == 3:
-                    required_parts = parts
-
-        if pin is None or required_parts is None:
-            return None
-
-        required = (required_parts[0], required_parts[1], required_parts[2])
         feature = (required[0], required[1])
         syntax_error: str | None = None
         try:
-            ast.parse(source, filename=str(core_path), feature_version=feature)
+            ast.parse(parsed.source, filename=str(core_path), feature_version=feature)
         except SyntaxError as exc:
             syntax_error = f"core.py is not Python {feature[0]}.{feature[1]} syntax: {exc}"
 
-        return cls(pin=pin, required=required, source=source, syntax_error=syntax_error)
+        return cls(pin=pin, required=required, source=parsed.source, syntax_error=syntax_error)
+
+    @classmethod
+    def from_core(cls, core_path: Path) -> VersionPolicy | None:
+        """Read ``PIN``, ``REQUIRED``, and floor syntax compatibility once."""
+
+        parsed = _CoreConstants.load(core_path)
+        if parsed is None:
+            return None
+        return cls._from_constants(core_path, parsed)
 
     @property
     def floor_line(self) -> str:
@@ -457,6 +508,160 @@ def _duplicate_heading_errors(text: str) -> list[str]:
     return [f"CHANGELOG has duplicate entries for {version}" for version in sorted(duplicates)]
 
 
+def _extract_shell_vars(sh_path: Path) -> dict[str, str]:
+    text = sh_path.read_text(encoding="utf-8")
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        match = re.match(r'^([A-Z0-9_]+)="([^"]*)"$', stripped)
+        if match:
+            found[match.group(1)] = match.group(2)
+        default_match = re.match(
+            r'^(PIN|REQUIRED)="\$\{MCP_BOOTSTRAP_[A-Z]+:-\$\{[A-Z]+:-([^}]+)\}\}"$',
+            stripped,
+        )
+        if default_match:
+            found[default_match.group(1)] = default_match.group(2)
+    next_match = re.search(r'"next"\s*:\s*"([^"]*)"', text)
+    if next_match:
+        found["NEXT_COMMAND"] = next_match.group(1)
+    return found
+
+
+def _extract_ps1_vars(ps1_path: Path) -> dict[str, Any]:
+    text = ps1_path.read_text(encoding="utf-8")
+    found: dict[str, Any] = {}
+    for name in ("UV_VERSION", "UV_MIN_FOR_PIN", "UV_DOWNLOAD_BASE"):
+        match = re.search(rf'^\${name}\s*=\s*"([^"]*)"', text, re.MULTILINE)
+        if match:
+            found[name] = match.group(1)
+    for key_var in ("PIN", "REQUIRED"):
+        match = re.search(
+            rf'^\${key_var}\s*=\s*Get-BootstrapDefault\s+"[^"]+"\s+"[^"]+"\s+"([^"]+)"',
+            text,
+            re.MULTILINE,
+        )
+        if match:
+            found[key_var] = match.group(1)
+    next_match = re.search(r'^\s*next\s*=\s*"([^"]*)"', text, re.MULTILINE)
+    if next_match:
+        found["NEXT_COMMAND"] = next_match.group(1)
+    sha_map: dict[str, tuple[str, str]] = {}
+    for match in re.finditer(
+        r'"(windows-[a-z0-9_]+)"\s*=\s*@\("([^"]+)",\s*"([0-9a-f]{64})"\)',
+        text,
+    ):
+        sha_map[match.group(1)] = (match.group(2), match.group(3))
+    found["UV_SHA256"] = sha_map
+    return found
+
+
+def check_uv_manifest_sync(
+    root: Path = ROOT,
+    *,
+    _core: _CoreConstants | None = None,
+) -> list[str]:
+    """Verify Starter Scripts agree with ``core.py`` on defaults, uv manifest, and next commands."""
+
+    pkg_dir = root / "src" / "python_mcp_bootstrap"
+    core_path = pkg_dir / "core.py"
+    sh_path = pkg_dir / "bootstrap.sh"
+    ps1_path = pkg_dir / "bootstrap.ps1"
+
+    errors: list[str] = []
+    for starter_path in (sh_path, ps1_path):
+        if not starter_path.is_file():
+            errors.append(f"missing starter script: {starter_path}")
+    parsed = _core if _core is not None else _CoreConstants.load(core_path)
+    if parsed is None:
+        errors.append(f"cannot read constants from {core_path}")
+        return errors
+    if errors:
+        return errors
+
+    core_vals = parsed.values
+    missing_keys = [key for key in _REQUIRED_CORE_SYNC_KEYS if key not in core_vals]
+    if missing_keys:
+        return [f"core.py is missing starter sync constants: {', '.join(missing_keys)}"]
+
+    req = _as_version_tuple(core_vals["REQUIRED"])
+    uv_min = _as_version_tuple(core_vals["UV_MIN_FOR_PIN"])
+    if req is None or uv_min is None:
+        return ["core.py REQUIRED and UV_MIN_FOR_PIN must be 3-int version tuples"]
+
+    raw_sha = core_vals["UV_SHA256"]
+    if not isinstance(raw_sha, dict):
+        return ["core.py UV_SHA256 must be a mapping"]
+    uv_sha256: dict[str, tuple[str, str]] = {}
+    for plat in (*_SH_PLATFORMS, *_PS1_PLATFORMS):
+        entry = raw_sha.get(plat)
+        if (
+            not isinstance(entry, tuple)
+            or len(entry) != 2
+            or not isinstance(entry[0], str)
+            or not isinstance(entry[1], str)
+        ):
+            errors.append(f"core.py UV_SHA256 is missing or invalid for {plat}")
+        else:
+            uv_sha256[plat] = (entry[0], entry[1])
+    if errors:
+        return errors
+
+    sh_vals = _extract_shell_vars(sh_path)
+    ps1_vals = _extract_ps1_vars(ps1_path)
+    core_floor = f"{req[0]}.{req[1]}" if req[2] == 0 else f"{req[0]}.{req[1]}.{req[2]}"
+    core_uv_min = f"{uv_min[0]}.{uv_min[1]}.{uv_min[2]}"
+
+    for label, vals in (("bootstrap.sh", sh_vals), ("bootstrap.ps1", ps1_vals)):
+        if vals.get("PIN") != core_vals["PIN"]:
+            errors.append(f"{label} PIN {vals.get('PIN')!r} != core {core_vals['PIN']!r}")
+        if vals.get("REQUIRED") != core_floor:
+            errors.append(f"{label} REQUIRED {vals.get('REQUIRED')!r} != core {core_floor!r}")
+        if vals.get("UV_VERSION") != core_vals["UV_VERSION"]:
+            errors.append(
+                f"{label} UV_VERSION {vals.get('UV_VERSION')!r} != core {core_vals['UV_VERSION']!r}"
+            )
+        if vals.get("UV_MIN_FOR_PIN") != core_uv_min:
+            errors.append(
+                f"{label} UV_MIN_FOR_PIN {vals.get('UV_MIN_FOR_PIN')!r} != core {core_uv_min!r}"
+            )
+        if vals.get("UV_DOWNLOAD_BASE") != core_vals["UV_DOWNLOAD_BASE"]:
+            errors.append(
+                f"{label} UV_DOWNLOAD_BASE {vals.get('UV_DOWNLOAD_BASE')!r} "
+                f"!= core {core_vals['UV_DOWNLOAD_BASE']!r}"
+            )
+
+    if sh_vals.get("NEXT_COMMAND") != core_vals["_SH_NEXT_COMMAND"]:
+        errors.append(
+            f"bootstrap.sh next {sh_vals.get('NEXT_COMMAND')!r} "
+            f"!= core {core_vals['_SH_NEXT_COMMAND']!r}"
+        )
+    if ps1_vals.get("NEXT_COMMAND") != core_vals["_PS1_NEXT_COMMAND"]:
+        errors.append(
+            f"bootstrap.ps1 next {ps1_vals.get('NEXT_COMMAND')!r} "
+            f"!= core {core_vals['_PS1_NEXT_COMMAND']!r}"
+        )
+
+    for plat, suffix in _SH_PLATFORMS.items():
+        expected_pair = uv_sha256[plat]
+        actual_pair = (
+            sh_vals.get(f"UV_ARCHIVE_{suffix}"),
+            sh_vals.get(f"UV_SHA256_{suffix}"),
+        )
+        if actual_pair != expected_pair:
+            errors.append(f"bootstrap.sh {plat} {actual_pair!r} != core {expected_pair!r}")
+
+    ps1_sha = ps1_vals.get("UV_SHA256")
+    ps1_sha_map: dict[str, Any] = ps1_sha if isinstance(ps1_sha, dict) else {}
+    for plat in _PS1_PLATFORMS:
+        if ps1_sha_map.get(plat) != uv_sha256[plat]:
+            errors.append(
+                f"bootstrap.ps1 {plat} {ps1_sha_map.get(plat)!r} != core {uv_sha256[plat]!r}"
+            )
+
+    return errors
+
+
 def _version_config_errors(project: object, tool: object) -> list[str]:
     """Validate that the version is dynamic and sourced from the package init."""
 
@@ -520,7 +725,10 @@ def run_check(
 
     core_path = root / "src" / "python_mcp_bootstrap" / "core.py"
     require(core_path.is_file(), "missing core.py")
-    policy = VersionPolicy.from_core(core_path) if core_path.is_file() else None
+    parsed_core = _CoreConstants.load(core_path) if core_path.is_file() else None
+    policy = (
+        VersionPolicy._from_constants(core_path, parsed_core) if parsed_core is not None else None
+    )
     if policy is None:
         failures.append("cannot read PIN and REQUIRED from core.py")
     else:
@@ -532,6 +740,8 @@ def run_check(
         if policy.syntax_error is not None:
             failures.append(policy.syntax_error)
         require(not policy.imports_mcp, "core.py imports mcp")
+    if parsed_core is not None:
+        failures.extend(check_uv_manifest_sync(root, _core=parsed_core))
 
     if tag is not None:
         require(tag == f"v{version}", f"tag {tag!r} does not match version {version!r}")

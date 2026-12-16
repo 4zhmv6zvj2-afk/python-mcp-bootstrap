@@ -14,8 +14,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
-from scripts.release_check import LOCAL_PATTERNS
-from scripts.vendor import check_uv_manifest_sync
+from scripts.release_check import LOCAL_PATTERNS, check_uv_manifest_sync
 
 from python_mcp_bootstrap import core
 

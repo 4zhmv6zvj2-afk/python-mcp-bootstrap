@@ -9,9 +9,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from scripts.vendor import MANIFEST_NAME, main, sha256, vendor
+from scripts import vendor as vendor_shim
+from scripts.vendor import MANIFEST_NAME, SourceSnapshot, main, sha256, vendor
 
 from python_mcp_bootstrap import __version__
+from python_mcp_bootstrap import vendor as pkg_vendor
 
 
 def _dest() -> str:
@@ -532,3 +534,64 @@ def test_hatch_build_hook_stamps_sdist_and_wheel_and_preserves_existing(tmp_path
     with pytest.raises(TypeError):
         broken_hook.initialize("0.4.0", {"force_include": "not-a-dict"})
     assert broken_hook._temp_dir is None
+
+
+def test_source_snapshot_plan_unifies_entries_and_validates_collisions(tmp_path: Path) -> None:
+    snapshot = SourceSnapshot.load()
+    target = tmp_path / "consumer"
+    target.mkdir()
+
+    core_plan = snapshot.plan(target, _dest())
+    assert core_plan.include_files_map is False
+    assert "files" not in core_plan.manifest
+    assert len(core_plan.files) == 1
+    assert core_plan.files[0].is_core is True
+    assert core_plan.files[0].mode is None
+
+    starter_plan = snapshot.plan(target, _dest(), with_starters=True)
+    assert starter_plan.include_files_map is True
+    assert "files" in starter_plan.manifest
+    assert len(starter_plan.files) == 3
+    by_name = {entry.path.name: entry for entry in starter_plan.files}
+    assert by_name["python_mcp_bootstrap.py"].is_core is True
+    assert by_name["bootstrap.sh"].mode == 0o755
+    assert by_name["bootstrap.ps1"].mode is None
+    assert set(starter_plan.manifest["files"]) == {
+        entry.manifest_key for entry in starter_plan.files
+    }
+
+    with pytest.raises(ValueError, match="collides"):
+        snapshot.plan(target, "bootstrap.sh", with_starters=True)
+    with pytest.raises(ValueError, match="manifest"):
+        snapshot.plan(target, MANIFEST_NAME, with_starters=True)
+    with pytest.raises(ValueError, match="inside target"):
+        snapshot.plan(target, ".")
+
+
+def test_vendor_rejects_starter_file_symlink_escape(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.sh"
+    outside.write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+    target = tmp_path / "consumer"
+    target.mkdir()
+    try:
+        (target / "bootstrap.sh").symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+
+    with pytest.raises(ValueError, match="inside target"):
+        vendor(target, "_vendor/python_mcp_bootstrap.py", starters_dir=".")
+
+
+def test_git_commit_rejects_non_hex_sha_and_starter_sync_is_not_in_vendor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        pkg_vendor.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="not-a-valid-sha\n"),
+    )
+    assert pkg_vendor.git_commit(tmp_path) == "unknown"
+    assert not hasattr(pkg_vendor, "check_uv_manifest_sync")
+    assert not hasattr(vendor_shim, "check_uv_manifest_sync")
