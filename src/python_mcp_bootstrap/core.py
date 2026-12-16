@@ -15,7 +15,7 @@ import keyword
 import os
 import re
 import sys
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -470,82 +470,6 @@ def venv_python(root: Path, venv_dir: str = VENV_DIR) -> Path:
     return _venv_python_for_platform(root, venv_dir, is_windows=os.name == "nt")
 
 
-def _uv_executable_candidates(root: Path | None, uv_bin_dir: str) -> list[str]:
-    is_windows = os.name == "nt"
-    exe_name = "uv.exe" if is_windows else "uv"
-    candidates: list[str] = []
-    seen: set[str] = set()
-
-    def add(path: str | Path | None) -> None:
-        if not path:
-            return
-        text = str(path)
-        if text not in seen:
-            seen.add(text)
-            candidates.append(text)
-
-    if root is not None:
-        local_uv = Path(root) / uv_bin_dir / exe_name
-        if local_uv.is_file() and os.access(local_uv, os.X_OK):
-            add(local_uv)
-
-    which_uv = _lazy("shutil").which("uv")
-    if which_uv:
-        add(which_uv)
-
-    home = Path.home()
-    fallback_paths: list[Path]
-    if is_windows:
-        fallback_paths = [
-            home / ".local" / "bin" / "uv.exe",
-            home / ".cargo" / "bin" / "uv.exe",
-        ]
-        local = os.environ.get("LOCALAPPDATA")
-        if local:
-            fallback_paths.extend(
-                [
-                    Path(local) / "uv" / "uv.exe",
-                    Path(local) / "Microsoft" / "WinGet" / "Links" / "uv.exe",
-                ]
-            )
-    else:
-        fallback_paths = [
-            home / ".local" / "bin" / "uv",
-            home / ".cargo" / "bin" / "uv",
-        ]
-
-    for candidate in fallback_paths:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            add(candidate)
-
-    return candidates
-
-
-def find_uv(
-    root: Path | None = None,
-    *,
-    uv_bin_dir: str = UV_BIN_DIR,
-    min_version: Version | None = UV_MIN_FOR_PIN,
-) -> str | None:
-    """Find uv without installing or downloading anything.
-
-    Checks ``root / uv_bin_dir``, ``PATH``, and standard user-local install
-    directories.  When multiple executables exist and ``min_version`` is set,
-    prefers the first candidate meeting ``min_version``.
-    """
-
-    candidates = _uv_executable_candidates(root, uv_bin_dir)
-    if not candidates:
-        return None
-    if min_version is None or len(candidates) == 1 or not Path(candidates[0]).is_file():
-        return candidates[0]
-    for candidate in candidates:
-        version = _uv_version(run_command, candidate, Path(candidate).parent, dict(os.environ))
-        if version is not None and version >= min_version:
-            return candidate
-    return candidates[0]
-
-
 _REDACT_PATTERNS: tuple[re.Pattern[str], ...] | None = None
 
 
@@ -712,11 +636,20 @@ def _move_aside(path: Path, *, rename: Callable[[Path, Path], None] | None = Non
     return backup
 
 
-def _verify_command(python: Path, spec: BootstrapSpec) -> list[str] | None:
+def _verify_command(
+    python: Path, spec: BootstrapSpec, *, emit_version: bool = False
+) -> list[str] | None:
     module = spec.verify_import
     if module is None:
         return None
-    code = f"import importlib; importlib.import_module({module!r})"
+    if emit_version:
+        code = (
+            "import sys, importlib; "
+            "print(sys.version.split()[0]); "
+            f"importlib.import_module({module!r})"
+        )
+    else:
+        code = f"import importlib; importlib.import_module({module!r})"
     # ``-I`` implies ``-P`` and also drops PYTHONPATH/user site: only the target
     # interpreter's own site-packages may satisfy the import.  Without this, a
     # flat package at the project root imports through the cwd on sys.path, the
@@ -744,21 +677,6 @@ def _step(command: list[str], result: dict[str, Any]) -> dict[str, Any]:
         "returncode": result.get("returncode"),
         "stderr": _redact(str(result.get("stderr", "")))[-2000:],
     }
-
-
-def _uv_version(run: Runner, uv: str | None, root: Path, env: dict[str, str]) -> Version | None:
-    """Return the installed uv version, or None when it cannot be determined."""
-
-    if uv is None:
-        return None
-    result = run([uv, "--version"], root, env, 10)
-    match = re.search(
-        r"(\d+)\.(\d+)\.(\d+)",
-        str(result.get("stdout", "")) + str(result.get("stderr", "")),
-    )
-    if match is None:
-        return None
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
 _EXIT_CODES: dict[str | None, int] = {
@@ -793,32 +711,202 @@ def _is_linux_glibc() -> bool:
     return str(libc_name).lower() == "glibc"
 
 
-def _current_platform_key() -> str | None:
-    """Return the pinned uv release platform key for the current OS and CPU."""
+def _platform_key_for(
+    sys_platform: str, machine: str, *, is_linux_glibc: bool = True
+) -> str | None:
+    """Map OS platform, CPU machine, and Linux glibc status to a ``UV_SHA256`` key."""
 
-    plat = str(sys.platform).lower()
-    machine = str(_lazy("platform").machine()).lower()
+    plat = sys_platform.lower()
+    arch = machine.lower()
     if plat == "darwin":
-        if machine in {"arm64", "aarch64"}:
+        if arch in {"arm64", "aarch64"}:
             return "darwin-arm64"
-        if machine in {"x86_64", "amd64"}:
+        if arch in {"x86_64", "amd64"}:
             return "darwin-x86_64"
         return None
     if plat.startswith("linux"):
-        if not _is_linux_glibc():
+        if not is_linux_glibc:
             return None
-        if machine in {"x86_64", "amd64"}:
+        if arch in {"x86_64", "amd64"}:
             return "linux-x86_64"
-        if machine in {"aarch64", "arm64"}:
+        if arch in {"aarch64", "arm64"}:
             return "linux-aarch64"
         return None
     if plat == "win32":
-        if machine in {"x86_64", "amd64"}:
+        if arch in {"x86_64", "amd64"}:
             return "windows-x86_64"
-        if machine in {"arm64", "aarch64"}:
+        if arch in {"arm64", "aarch64"}:
             return "windows-arm64"
         return None
     return None
+
+
+def _current_platform_key() -> str | None:
+    """Return the pinned uv release platform key for the current OS and CPU."""
+
+    plat = str(sys.platform)
+    machine = str(_lazy("platform").machine())
+    is_glibc = _is_linux_glibc() if plat.lower().startswith("linux") else False
+    return _platform_key_for(plat, machine, is_linux_glibc=is_glibc)
+
+
+# ---------------------------------------------------------------------------
+# uv discovery, version caching, and SHA-256-verified pinned acquisition
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _ResolvedUv:
+    """Discovered or downloaded ``uv`` executable with its cached version probe."""
+
+    path: str
+    version: Version | None = None
+    version_known: bool = False
+
+
+def _uv_version(run: Runner, uv: str | None, root: Path, env: dict[str, str]) -> Version | None:
+    """Return the installed uv version, or None when it cannot be determined."""
+
+    if uv is None:
+        return None
+    result = run([uv, "--version"], root, env, 10)
+    match = re.search(
+        r"(\d+)\.(\d+)\.(\d+)",
+        str(result.get("stdout", "")) + str(result.get("stderr", "")),
+    )
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _uv_executable_candidates(
+    root: Path | None,
+    uv_bin_dir: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    is_windows: bool | None = None,
+) -> list[str]:
+    windows = (os.name == "nt") if is_windows is None else is_windows
+    environ = os.environ if env is None else env
+    exe_name = "uv.exe" if windows else "uv"
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def add(path: str | Path | None) -> None:
+        if not path:
+            return
+        text = str(path)
+        if text not in seen:
+            seen.add(text)
+            candidates.append(text)
+
+    if root is not None:
+        local_uv = Path(root) / uv_bin_dir / exe_name
+        if local_uv.is_file() and os.access(local_uv, os.X_OK):
+            add(local_uv)
+
+    which_uv = _lazy("shutil").which("uv")
+    if which_uv:
+        add(which_uv)
+
+    home = Path.home()
+    fallback_paths: list[Path]
+    if windows:
+        fallback_paths = [
+            home / ".local" / "bin" / "uv.exe",
+            home / ".cargo" / "bin" / "uv.exe",
+        ]
+        local = environ.get("LOCALAPPDATA")
+        if local:
+            fallback_paths.extend(
+                [
+                    Path(local) / "uv" / "uv.exe",
+                    Path(local) / "Microsoft" / "WinGet" / "Links" / "uv.exe",
+                ]
+            )
+    else:
+        fallback_paths = [
+            home / ".local" / "bin" / "uv",
+            home / ".cargo" / "bin" / "uv",
+        ]
+
+    for candidate in fallback_paths:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            add(candidate)
+
+    return candidates
+
+
+def _discover_uv(
+    root: Path | None,
+    uv_bin_dir: str,
+    *,
+    min_version: Version | None,
+    run: Runner,
+    env: dict[str, str],
+    is_windows: bool,
+) -> _ResolvedUv | None:
+    """Locate a usable ``uv`` candidate and cache any version probe performed."""
+
+    candidates = _uv_executable_candidates(root, uv_bin_dir, env=env, is_windows=is_windows)
+    if not candidates:
+        return None
+    if min_version is None or len(candidates) == 1 or not Path(candidates[0]).is_file():
+        return _ResolvedUv(path=candidates[0])
+    first_version: Version | None = None
+    for index, candidate in enumerate(candidates):
+        version = _uv_version(run, candidate, Path(candidate).parent, env)
+        if index == 0:
+            first_version = version
+        if version is not None and version >= min_version:
+            return _ResolvedUv(path=candidate, version=version, version_known=True)
+    return _ResolvedUv(path=candidates[0], version=first_version, version_known=True)
+
+
+def find_uv(
+    root: Path | None = None,
+    *,
+    uv_bin_dir: str = UV_BIN_DIR,
+    min_version: Version | None = UV_MIN_FOR_PIN,
+) -> str | None:
+    """Find uv without installing or downloading anything.
+
+    Checks ``root / uv_bin_dir``, ``PATH``, and standard user-local install
+    directories.  When multiple executables exist and ``min_version`` is set,
+    prefers the first candidate meeting ``min_version``.
+    """
+
+    found = _discover_uv(
+        root,
+        uv_bin_dir,
+        min_version=min_version,
+        run=run_command,
+        env=dict(os.environ),
+        is_windows=os.name == "nt",
+    )
+    return found.path if found is not None else None
+
+
+def _pin_needs_uv_min(spec: BootstrapSpec) -> bool:
+    pin_version = version_tuple(spec.pin)
+    default_pin = version_tuple(PIN)
+    return pin_version is not None and default_pin is not None and pin_version >= default_pin
+
+
+def _read_capped_stream(stream: IO[bytes], *, label: str = "extracted binary") -> bytes:
+    """Read ``stream`` in 64 KiB chunks, aborting above ``_MAX_UV_ARCHIVE_BYTES``."""
+
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _MAX_UV_ARCHIVE_BYTES:
+            raise ValueError(f"{label} exceeds {_MAX_UV_ARCHIVE_BYTES} bytes limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _download_https(url: str, timeout: int) -> bytes:
@@ -829,33 +917,9 @@ def _download_https(url: str, timeout: int) -> bytes:
     if parsed.scheme != "https":
         raise ValueError(f"refusing non-HTTPS download URL: {url!r}")
     request = urllib_mod.request.Request(url, headers={"User-Agent": "python-mcp-bootstrap"})
-    chunks: list[bytes] = []
-    total = 0
     # Scheme is explicitly validated above to be https:// only.
     with urllib_mod.request.urlopen(request, timeout=timeout) as response:
-        while True:
-            chunk = response.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > _MAX_UV_ARCHIVE_BYTES:
-                raise ValueError(f"downloaded archive exceeds {_MAX_UV_ARCHIVE_BYTES} bytes limit")
-            chunks.append(chunk)
-    return b"".join(chunks)
-
-
-def _read_capped_stream(stream: IO[bytes]) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = stream.read(65536)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > _MAX_UV_ARCHIVE_BYTES:
-            raise ValueError(f"extracted binary exceeds {_MAX_UV_ARCHIVE_BYTES} bytes limit")
-        chunks.append(chunk)
-    return b"".join(chunks)
+        return _read_capped_stream(response, label="downloaded archive")
 
 
 def _extract_tar_uv_bytes(archive_bytes: bytes, binary_name: str) -> bytes:
@@ -933,6 +997,131 @@ def _safe_extract_uv(
     return target
 
 
+def _install_pinned_uv(
+    root: Path,
+    spec: BootstrapSpec,
+    host: _Host,
+    steps: list[dict[str, Any]],
+    *,
+    manifest: Mapping[str, tuple[str, str]] | None = None,
+) -> tuple[_ResolvedUv | None, str | None]:
+    """Download, SHA-256 verify, and extract the pinned ``uv`` binary."""
+
+    effective_manifest = manifest if manifest is not None else host.uv_manifest
+    platform_key = host.platform_key()
+    if platform_key is None or platform_key not in effective_manifest:
+        return None, f"unsupported platform for pinned uv download: {platform_key!r}"
+    archive_name, expected_sha256 = effective_manifest[platform_key]
+    url = f"{UV_DOWNLOAD_BASE}/{UV_VERSION}/{archive_name}"
+    download_cmd = ["download-uv", url]
+    hashlib_mod = _lazy("hashlib")
+    hmac_mod = _lazy("hmac")
+    tarfile_mod = _lazy("tarfile")
+    zipfile_mod = _lazy("zipfile")
+    urllib_mod = _lazy("urllib")
+    try:
+        archive_bytes = host.download(url, 120)
+        actual_sha256 = hashlib_mod.sha256(archive_bytes).hexdigest()
+        if not hmac_mod.compare_digest(actual_sha256, expected_sha256):
+            raise ValueError(
+                f"SHA-256 mismatch for {archive_name}: expected {expected_sha256}, got {actual_sha256}"
+            )
+        installed = _safe_extract_uv(
+            archive_bytes,
+            archive_name,
+            root / spec.uv_bin_dir,
+            is_windows=platform_key.startswith("windows-"),
+        )
+    except (
+        OSError,
+        ValueError,
+        tarfile_mod.TarError,
+        zipfile_mod.BadZipFile,
+        urllib_mod.error.URLError,
+    ) as exc:
+        detail = _redact(str(exc))
+        steps.append(_step(download_cmd, {"returncode": 1, "stderr": detail}))
+        return None, detail
+    steps.append(_step(download_cmd, {"returncode": 0, "stderr": ""}))
+    return (
+        _ResolvedUv(path=str(installed), version=version_tuple(UV_VERSION), version_known=True),
+        None,
+    )
+
+
+class _UvResolver:
+    """Resolve ``uv``, acquire a pinned copy when allowed, and cache its version."""
+
+    def __init__(
+        self,
+        root: Path,
+        spec: BootstrapSpec,
+        host: _Host,
+        *,
+        uv_pinned: bool = False,
+        manifest: Mapping[str, tuple[str, str]] | None = None,
+    ) -> None:
+        self._root = root
+        self._spec = spec
+        self._host = host
+        self._uv_pinned = uv_pinned
+        self._manifest: Mapping[str, tuple[str, str]] = (
+            manifest if manifest is not None else host.uv_manifest
+        )
+
+    def can_download(self) -> bool:
+        if self._uv_pinned or not self._spec.download_uv:
+            return False
+        disabled = self._host.env.get(_NO_UV_DOWNLOAD_ENV, "").strip().lower()
+        if disabled in {"1", "true", "yes"}:
+            return False
+        platform_key = self._host.platform_key()
+        return platform_key is not None and platform_key in self._manifest
+
+    def _ensure_version(self, resolved: _ResolvedUv) -> _ResolvedUv:
+        if resolved.version_known:
+            return resolved
+        version = _uv_version(self._host.run, resolved.path, self._root, dict(self._host.env))
+        return _ResolvedUv(path=resolved.path, version=version, version_known=True)
+
+    def _install_or_fail(self, steps: list[dict[str, Any]]) -> _ResolvedUv | _Outcome:
+        installed, download_error = _install_pinned_uv(
+            self._root, self._spec, self._host, steps, manifest=self._manifest
+        )
+        if installed is None:
+            return _provision_failure(
+                "provision_failed", self._spec, detail=download_error, steps=steps
+            )
+        return installed
+
+    def resolve(self, *, need_venv: bool, steps: list[dict[str, Any]]) -> _ResolvedUv | _Outcome:
+        min_version = UV_MIN_FOR_PIN if (need_venv and _pin_needs_uv_min(self._spec)) else None
+        resolved = self._host.find_uv(self._root, self._spec.uv_bin_dir, min_version=min_version)
+        if resolved is None:
+            if not self.can_download():
+                return _provision_failure("needs_uv", self._spec, tip=self._spec.uv_install)
+            return self._install_or_fail(steps)
+
+        if min_version is not None and self.can_download():
+            resolved = self._ensure_version(resolved)
+            if resolved.version is not None and resolved.version < min_version:
+                return self._install_or_fail(steps)
+
+        return resolved
+
+    def upgrade_tip(self, resolved: _ResolvedUv) -> str | None:
+        if not _pin_needs_uv_min(self._spec):
+            return None
+        probed = self._ensure_version(resolved)
+        if probed.version is None or probed.version >= UV_MIN_FOR_PIN:
+            return None
+        return (
+            f"installed uv reports {format_version(probed.version)}, which may not resolve "
+            "the pinned Python build. Run `uv self update`, or pass --python with an "
+            "interpreter that is already installed."
+        )
+
+
 class _Host(Protocol):
     """Internal seam for process and OS dependencies."""
 
@@ -948,9 +1137,18 @@ class _Host(Protocol):
     @property
     def is_windows(self) -> bool: ...
 
+    @property
+    def uv_manifest(self) -> Mapping[str, tuple[str, str]]: ...
+
     def venv_python(self, root: Path, venv_dir: str) -> Path: ...
 
-    def find_uv(self, root: Path | None = None, uv_bin_dir: str = UV_BIN_DIR) -> str | None: ...
+    def find_uv(
+        self,
+        root: Path | None = None,
+        uv_bin_dir: str = UV_BIN_DIR,
+        *,
+        min_version: Version | None = UV_MIN_FOR_PIN,
+    ) -> _ResolvedUv | None: ...
 
     def platform_key(self) -> str | None: ...
 
@@ -961,6 +1159,10 @@ class _Host(Protocol):
     ) -> dict[str, Any]: ...
 
     def probe(self, exe: str) -> Version | None: ...
+
+    def probe_and_verify(
+        self, python: Path, spec: BootstrapSpec, root: Path, env: dict[str, str]
+    ) -> tuple[Version | None, bool]: ...
 
     def exec(self, path: str, argv: list[str], env: dict[str, str]) -> int | None: ...
 
@@ -991,11 +1193,28 @@ class _RealHost:
     def is_windows(self) -> bool:
         return os.name == "nt"
 
+    @property
+    def uv_manifest(self) -> Mapping[str, tuple[str, str]]:
+        return UV_SHA256
+
     def venv_python(self, root: Path, venv_dir: str) -> Path:
         return venv_python(root, venv_dir)
 
-    def find_uv(self, root: Path | None = None, uv_bin_dir: str = UV_BIN_DIR) -> str | None:
-        return find_uv(root, uv_bin_dir=uv_bin_dir)
+    def find_uv(
+        self,
+        root: Path | None = None,
+        uv_bin_dir: str = UV_BIN_DIR,
+        *,
+        min_version: Version | None = UV_MIN_FOR_PIN,
+    ) -> _ResolvedUv | None:
+        return _discover_uv(
+            root,
+            uv_bin_dir,
+            min_version=min_version,
+            run=self.run,
+            env=dict(self.env),
+            is_windows=self.is_windows,
+        )
 
     def platform_key(self) -> str | None:
         return _current_platform_key()
@@ -1016,13 +1235,12 @@ class _RealHost:
     ) -> tuple[Version | None, bool]:
         if not python.is_file():
             return (None, False)
-        module = spec.verify_import
-        if module is None:
+        command = _verify_command(python, spec, emit_version=True)
+        if command is None:
             found = self.probe(str(python))
             return (found, bool(found and found >= spec.required))
         # Fuse version probe and isolated import check into a single -I -P subprocess.
-        code = f"import sys, importlib; print(sys.version.split()[0]); importlib.import_module({module!r})"
-        result = self.run([str(python), "-I", "-P", "-c", code], root, env, 60)
+        result = self.run(command, root, env, 60)
         stdout_lines = str(result.get("stdout", "")).splitlines()
         found = version_tuple(stdout_lines[0]) if stdout_lines else None
         if found is None:
@@ -1077,15 +1295,25 @@ class _HostOverrides:
     def is_windows(self) -> bool:
         return self._base.is_windows
 
+    @property
+    def uv_manifest(self) -> Mapping[str, tuple[str, str]]:
+        return self._base.uv_manifest
+
     def venv_python(self, root: Path, venv_dir: str) -> Path:
         return self._base.venv_python(root, venv_dir)
 
-    def find_uv(self, root: Path | None = None, uv_bin_dir: str = UV_BIN_DIR) -> str | None:
-        return self._uv if self._uv else self._base.find_uv(root, uv_bin_dir)
+    def find_uv(
+        self,
+        root: Path | None = None,
+        uv_bin_dir: str = UV_BIN_DIR,
+        *,
+        min_version: Version | None = UV_MIN_FOR_PIN,
+    ) -> _ResolvedUv | None:
+        if self._uv:
+            return _ResolvedUv(path=self._uv)
+        return self._base.find_uv(root, uv_bin_dir, min_version=min_version)
 
     def platform_key(self) -> str | None:
-        if self._uv is not None:
-            return None
         return self._base.platform_key()
 
     def download(self, url: str, timeout: int) -> bytes:
@@ -1107,9 +1335,7 @@ class _HostOverrides:
         self, python: Path, spec: BootstrapSpec, root: Path, env: dict[str, str]
     ) -> tuple[Version | None, bool]:
         if self._probe is None and self._run is None:
-            base_fn = getattr(self._base, "probe_and_verify", None)
-            if base_fn is not None:
-                return cast("tuple[Version | None, bool]", base_fn(python, spec, root, env))
+            return self._base.probe_and_verify(python, spec, root, env)
         found = self.probe(str(python))
         if not found or found < spec.required:
             return (found, False)
@@ -1170,14 +1396,6 @@ class _VenvState:
     version: Version | None = None
 
 
-@dataclass(frozen=True)
-class _ParsedArgs:
-    cleaned: list[str]
-    override: str | None
-    consent: bool
-    handed_off: bool = False
-
-
 def _sanitize_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     sanitized: list[dict[str, Any]] = []
     for entry in steps:
@@ -1212,108 +1430,11 @@ def _outcome(reason: str | None, spec: BootstrapSpec, **fields: object) -> _Outc
     return _Outcome(code=_EXIT_CODES[reason], payload=payload)
 
 
-def _pin_needs_uv_min(spec: BootstrapSpec) -> bool:
-    pin_version = version_tuple(spec.pin)
-    default_pin = version_tuple(PIN)
-    return pin_version is not None and default_pin is not None and pin_version >= default_pin
-
-
-def _can_download_uv(spec: BootstrapSpec, host: _Host) -> bool:
-    if not spec.download_uv:
-        return False
-    disabled = host.env.get(_NO_UV_DOWNLOAD_ENV, "").strip().lower()
-    if disabled in {"1", "true", "yes"}:
-        return False
-    platform_key = host.platform_key()
-    return platform_key is not None and platform_key in UV_SHA256
-
-
-def _install_pinned_uv(
-    root: Path,
-    spec: BootstrapSpec,
-    host: _Host,
-    steps: list[dict[str, Any]],
-) -> tuple[str | None, str | None]:
-    platform_key = host.platform_key()
-    if platform_key is None or platform_key not in UV_SHA256:
-        return None, f"unsupported platform for pinned uv download: {platform_key!r}"
-    archive_name, expected_sha256 = UV_SHA256[platform_key]
-    url = f"{UV_DOWNLOAD_BASE}/{UV_VERSION}/{archive_name}"
-    download_cmd = ["download-uv", url]
-    hashlib_mod = _lazy("hashlib")
-    hmac_mod = _lazy("hmac")
-    tarfile_mod = _lazy("tarfile")
-    zipfile_mod = _lazy("zipfile")
-    urllib_mod = _lazy("urllib")
-    try:
-        archive_bytes = host.download(url, 120)
-        actual_sha256 = hashlib_mod.sha256(archive_bytes).hexdigest()
-        if not hmac_mod.compare_digest(actual_sha256, expected_sha256):
-            raise ValueError(
-                f"SHA-256 mismatch for {archive_name}: expected {expected_sha256}, got {actual_sha256}"
-            )
-        installed = _safe_extract_uv(
-            archive_bytes,
-            archive_name,
-            root / spec.uv_bin_dir,
-            is_windows=platform_key.startswith("windows-"),
-        )
-    except (
-        OSError,
-        ValueError,
-        tarfile_mod.TarError,
-        zipfile_mod.BadZipFile,
-        urllib_mod.error.URLError,
-    ) as exc:
-        detail = _redact(str(exc))
-        steps.append(_step(download_cmd, {"returncode": 1, "stderr": detail}))
-        return None, detail
-    steps.append(_step(download_cmd, {"returncode": 0, "stderr": ""}))
-    return str(installed), None
-
-
-def _uv_upgrade_tip(
-    spec: BootstrapSpec,
-    uv: str,
-    root: Path,
-    env: dict[str, str],
-    host: _Host,
-) -> str | None:
-    if not _pin_needs_uv_min(spec):
-        return None
-    version = _uv_version(host.run, uv, root, env)
-    if version is None or version >= UV_MIN_FOR_PIN:
-        return None
-    return (
-        f"installed uv reports {format_version(version)}, which may not resolve "
-        "the pinned Python build. Run `uv self update`, or pass --python with an "
-        "interpreter that is already installed."
-    )
-
-
-def _probe_and_verify(
-    host: _Host,
-    python: Path,
-    spec: BootstrapSpec,
-    root: Path,
-    env: dict[str, str],
-) -> tuple[Version | None, bool]:
-    """Probe ``python`` and verify ``spec.verify_import`` in one step when supported."""
-
-    fn = getattr(host, "probe_and_verify", None)
-    if fn is not None:
-        return cast("tuple[Version | None, bool]", fn(python, spec, root, env))
-    found = host.probe(str(python))
-    if not found or found < spec.required:
-        return (found, False)
-    return (found, _installed(python, spec, root, env, host.run))
-
-
 def _inspect_venv(root: Path, spec: BootstrapSpec, host: _Host) -> _VenvState:
     python = host.venv_python(root, spec.venv_dir)
     if not python.is_file():
         return _VenvState(python=python, status="missing_or_mismatch")
-    found, verified = _probe_and_verify(host, python, spec, root, dict(host.env))
+    found, verified = host.probe_and_verify(python, spec, root, dict(host.env))
     if not found or found < spec.required:
         return _VenvState(python=python, status="missing_or_mismatch", version=found)
     if verified:
@@ -1325,16 +1446,12 @@ def _provision_failure(
     reason: str,
     spec: BootstrapSpec,
     *,
-    uv: str | None = None,
-    root: Path | None = None,
-    host: _Host | None = None,
+    tip: str | None = None,
     **extra: object,
 ) -> _Outcome:
     fields: dict[str, object] = {"card": spec.card, **extra}
-    if reason == "provision_failed" and uv is not None and root is not None and host is not None:
-        tip = _uv_upgrade_tip(spec, uv, root, dict(host.env), host)
-        if tip is not None:
-            fields["tip"] = tip
+    if tip is not None:
+        fields["tip"] = tip
     return _outcome(reason, spec, **fields)
 
 
@@ -1344,6 +1461,7 @@ def _provision_outcome(
     host: _Host,
     *,
     venv_state: _VenvState | None = None,
+    uv_pinned: bool = False,
 ) -> _Outcome:
     root = Path(root)
     state = venv_state if venv_state is not None else _inspect_venv(root, spec, host)
@@ -1377,22 +1495,21 @@ def _provision_outcome(
                     steps=steps,
                 )
 
-    uv = host.find_uv(root, spec.uv_bin_dir)
-    if not uv:
-        if not _can_download_uv(spec, host):
-            return _provision_failure("needs_uv", spec, tip=spec.uv_install)
-        uv, download_error = _install_pinned_uv(root, spec, host, steps)
-        if uv is None:
-            return _provision_failure("provision_failed", spec, detail=download_error, steps=steps)
-    elif need_venv and _pin_needs_uv_min(spec) and _can_download_uv(spec, host):
-        existing_version = _uv_version(host.run, uv, root, dict(host.env))
-        if existing_version is not None and existing_version < UV_MIN_FOR_PIN:
-            fresh_uv, download_error = _install_pinned_uv(root, spec, host, steps)
-            if fresh_uv is None:
-                return _provision_failure(
-                    "provision_failed", spec, detail=download_error, steps=steps
-                )
-            uv = fresh_uv
+    uv_resolver = _UvResolver(root, spec, host, uv_pinned=uv_pinned)
+    uv_result = uv_resolver.resolve(need_venv=need_venv, steps=steps)
+    if isinstance(uv_result, _Outcome):
+        return uv_result
+    resolved_uv = uv_result
+    uv = resolved_uv.path
+
+    def fail_provision(**extra: object) -> _Outcome:
+        return _provision_failure(
+            "provision_failed",
+            spec,
+            tip=uv_resolver.upgrade_tip(resolved_uv),
+            steps=steps,
+            **extra,
+        )
 
     if need_venv and (venv_path.exists() or venv_path.is_symlink()):
         try:
@@ -1414,9 +1531,7 @@ def _provision_outcome(
             result = host.run(command, root, env, timeout)
             steps.append(_step(command, result))
             if result.get("returncode") != 0:
-                return _provision_failure(
-                    "provision_failed", spec, uv=uv, root=root, host=host, steps=steps
-                )
+                return fail_provision()
 
     for req_files, failure_reason in (
         (spec.build_requirements, "build_requirements_failed"),
@@ -1456,30 +1571,18 @@ def _provision_outcome(
     result = host.run(install_command, root, env, 600)
     steps.append(_step(install_command, result))
     if result.get("returncode") != 0:
-        return _provision_failure(
-            "provision_failed", spec, uv=uv, root=root, host=host, steps=steps
-        )
+        return fail_provision()
 
     verify_command = _verify_command(python, spec)
     if verify_command is not None:
         result = host.run(verify_command, root, env, 60)
         steps.append(_step(verify_command, result))
         if result.get("returncode") != 0:
-            return _provision_failure(
-                "provision_failed", spec, uv=uv, root=root, host=host, steps=steps
-            )
+            return fail_provision()
 
     found = host.probe(str(python))
     if not found or found < spec.required:
-        return _provision_failure(
-            "provision_failed",
-            spec,
-            uv=uv,
-            root=root,
-            host=host,
-            steps=steps,
-            python_version=None,
-        )
+        return fail_provision(python_version=None)
 
     # Only a run that installed the pin may advance ``.python-version``.  On a
     # reuse/repair path the existing interpreter is already good, so writing
@@ -1530,7 +1633,12 @@ def provision(
     """
 
     host = _resolve_host(_host, uv=uv, run=run, probe=probe)
-    return _provision_outcome(root, spec, host).payload
+    return _provision_outcome(root, spec, host, uv_pinned=uv is not None).payload
+
+
+# ---------------------------------------------------------------------------
+# Argument parsing and Handoff state
+# ---------------------------------------------------------------------------
 
 
 def _default_exec(path: str, argv: list[str], env: dict[str, str]) -> int | None:
@@ -1544,44 +1652,6 @@ def _default_exec(path: str, argv: list[str], env: dict[str, str]) -> int | None
 _HANDOFF_ENV_VAR = "_MCP_BOOTSTRAP_HANDED_OFF"
 
 
-def _exec_handoff(
-    host: _Host,
-    python: Path,
-    root: Path,
-    spec: BootstrapSpec,
-    args: list[str],
-) -> int:
-    """Replace this process with the chosen interpreter, same script and args."""
-
-    env = dict(host.env)
-    env[spec.env_var] = str(python)
-    env[_HANDOFF_ENV_VAR] = spec.env_var
-    argv = [str(python), str(Path(root) / spec.entrypoint), *args]
-    try:
-        result = host.exec(str(python), argv, env)
-    except OSError as exc:
-        return _outcome(
-            "exec_failed",
-            spec,
-            interpreter=str(python),
-            detail=str(exc),
-        ).emit(host)
-    return int(result or 0)
-
-
-def _handed_off(spec: BootstrapSpec, host: _Host) -> bool:
-    """True when a previous handoff recorded a usable interpreter.
-
-    ``spec.env_var`` is the handoff signal.  A consumer may branch on it and
-    continue without calling ``bootstrap()`` again, so the first pass is
-    allowed to exec once to set it.  Every later pass sees it set, which is
-    what keeps a consumer that does not branch from looping.
-    """
-
-    recorded = host.env.get(spec.env_var, "").strip()
-    return bool(recorded) and Path(recorded).is_file()
-
-
 def _normalize_interpreter_path(value: str) -> str:
     """Normalize an interpreter path by resolving only its parent directory."""
 
@@ -1593,10 +1663,15 @@ def _normalize_interpreter_path(value: str) -> str:
     return os.path.normcase(str(parent / expanded.name))
 
 
-def _parse_args(args: list[str], spec: BootstrapSpec, host: _Host) -> _ParsedArgs | _Outcome:
-    if host.env.get(_HANDOFF_ENV_VAR) == spec.env_var:
-        host.env.pop(_HANDOFF_ENV_VAR, None)
-        return _ParsedArgs(cleaned=list(args), override=None, consent=False, handed_off=True)
+@dataclass(frozen=True)
+class _ParsedArgs:
+    cleaned: list[str]
+    override: str | None = None
+    consent: bool = False
+
+
+def _parse_args(args: list[str], spec: BootstrapSpec) -> _ParsedArgs | _Outcome:
+    """Parse bootstrap flags (``--python``, ``--install-python``, ``--``) purely."""
 
     cleaned: list[str] = []
     override: str | None = None
@@ -1629,6 +1704,102 @@ def _parse_args(args: list[str], spec: BootstrapSpec, host: _Host) -> _ParsedArg
     return _ParsedArgs(cleaned=cleaned, override=override, consent=consent)
 
 
+@dataclass(frozen=True)
+class _Handoff:
+    """One-shot handoff re-entry state, loop guard, and process exec helper."""
+
+    spec: BootstrapSpec
+    host: _Host
+    reentered: bool
+    recorded_interpreter: str
+
+    @classmethod
+    def enter(cls, spec: BootstrapSpec, host: _Host) -> _Handoff:
+        """Consume any one-shot re-entry token before argument parsing or continuation."""
+
+        reentered = False
+        if host.env.get(_HANDOFF_ENV_VAR) == spec.env_var:
+            host.env.pop(_HANDOFF_ENV_VAR, None)
+            reentered = True
+        recorded = host.env.get(spec.env_var, "").strip()
+        return cls(
+            spec=spec,
+            host=host,
+            reentered=reentered,
+            recorded_interpreter=recorded,
+        )
+
+    def parse_args(self, args: list[str]) -> _ParsedArgs | _Outcome:
+        """Skip bootstrap flag parsing after an exec handoff; otherwise parse flags."""
+
+        if self.reentered:
+            return _ParsedArgs(cleaned=list(args))
+        return _parse_args(args, self.spec)
+
+    def skips_running_verify(self) -> bool:
+        """True when re-entering under the same interpreter already verified before exec."""
+
+        return (
+            self.reentered
+            and bool(self.recorded_interpreter)
+            and _normalize_interpreter_path(self.host.executable)
+            == _normalize_interpreter_path(self.recorded_interpreter)
+        )
+
+    def has_prior_handoff(self) -> bool:
+        """True when a previous handoff recorded a usable interpreter.
+
+        ``spec.env_var`` is the handoff signal.  A consumer may branch on it and
+        continue without calling ``bootstrap()`` again, so the first pass is
+        allowed to exec once to set it.  Every later pass sees it set, which is
+        what keeps a consumer that does not branch from looping.
+        """
+
+        return bool(self.recorded_interpreter) and Path(self.recorded_interpreter).is_file()
+
+    def continue_in_process(self, continuation: Main, args: list[str]) -> int:
+        """Record the running interpreter and invoke the in-process continuation."""
+
+        self.host.env[self.spec.env_var] = self.host.executable
+        return continuation(args)
+
+    def missing_continuation(self) -> int:
+        """Report a re-entry loop guard failure when no continuation is configured."""
+
+        return _outcome(
+            "missing_continuation",
+            self.spec,
+            interpreter=self.host.executable,
+            required=f">={floor_text(self.spec.required)}",
+            pin=self.spec.pin,
+            env_var=self.spec.env_var,
+            handed_off=True,
+            detail=(
+                "the running interpreter already meets the floor and no continuation "
+                "is configured; pass BootstrapSpec.package_main (or main_fn) so setup "
+                "can continue in-process instead of re-executing this entry point"
+            ),
+        ).emit(self.host)
+
+    def exec(self, python: Path, root: Path, args: list[str]) -> int:
+        """Replace this process with the chosen interpreter, same script and args."""
+
+        env = dict(self.host.env)
+        env[self.spec.env_var] = str(python)
+        env[_HANDOFF_ENV_VAR] = self.spec.env_var
+        argv = [str(python), str(Path(root) / self.spec.entrypoint), *args]
+        try:
+            result = self.host.exec(str(python), argv, env)
+        except OSError as exc:
+            return _outcome(
+                "exec_failed",
+                self.spec,
+                interpreter=str(python),
+                detail=str(exc),
+            ).emit(self.host)
+        return int(result or 0)
+
+
 def _next_command(root: Path, spec: BootstrapSpec, host: _Host) -> str:
     """Return the copy-pasteable ``--install-python`` command for ``next``."""
 
@@ -1639,6 +1810,48 @@ def _next_command(root: Path, spec: BootstrapSpec, host: _Host) -> str:
         return _PS1_NEXT_COMMAND
     python_cmd = "python" if host.is_windows else "python3"
     return f"{python_cmd} {spec.entrypoint} --install-python"
+
+
+def _consent_card_outcome(
+    root: Path,
+    spec: BootstrapSpec,
+    host: _Host,
+    running: Version,
+    venv_state: _VenvState,
+) -> _Outcome:
+    """Build the repair or consent card outcome when ``--install-python`` was not passed."""
+
+    common: dict[str, object] = {
+        "required": f">={floor_text(spec.required)}",
+        "pin": spec.pin,
+        "needs_consent": True,
+        "next": _next_command(root, spec, host),
+    }
+    if venv_state.status == "needs_repair" and venv_state.version is not None:
+        return _outcome(
+            "needs_install",
+            spec,
+            interpreter=str(venv_state.python),
+            python_version=format_version(venv_state.version),
+            card=spec.repair_card,
+            **common,
+        )
+    if running >= spec.required and spec.verify_import is not None:
+        return _outcome(
+            "needs_install",
+            spec,
+            interpreter=host.executable,
+            python_version=format_version(running),
+            card=spec.repair_card,
+            **common,
+        )
+    return _outcome(
+        "python_too_old",
+        spec,
+        found=format_version(running),
+        card=spec.card,
+        **common,
+    )
 
 
 def bootstrap(
@@ -1670,7 +1883,8 @@ def bootstrap(
     )
     root = Path(root)
 
-    parsed = _parse_args(args, spec, host)
+    handoff = _Handoff.enter(spec, host)
+    parsed = handoff.parse_args(args)
     if isinstance(parsed, _Outcome):
         return parsed.emit(host)
 
@@ -1679,7 +1893,7 @@ def bootstrap(
 
     if parsed.override is not None:
         override_path = Path(parsed.override)
-        found, verified = _probe_and_verify(host, override_path, spec, root, dict(host.env))
+        found, verified = host.probe_and_verify(override_path, spec, root, dict(host.env))
         if not found or found < spec.required:
             return _outcome(
                 "python_too_old",
@@ -1700,86 +1914,33 @@ def bootstrap(
                 detail=f"cannot import {spec.verify_import!r} from this interpreter",
                 override=True,
             ).emit(host)
-        return _exec_handoff(host, override_path, root, spec, parsed.cleaned)
+        return handoff.exec(override_path, root, parsed.cleaned)
 
     running_has_app = True
-    if running >= spec.required and spec.verify_import is not None:
-        recorded = host.env.get(spec.env_var, "").strip()
-        same_handed_off_interpreter = (
-            parsed.handed_off
-            and bool(recorded)
-            and _normalize_interpreter_path(host.executable)
-            == _normalize_interpreter_path(recorded)
-        )
-        if not same_handed_off_interpreter:
-            running_has_app = _installed(
-                Path(host.executable), spec, root, dict(host.env), host.run
-            )
+    if (
+        running >= spec.required
+        and spec.verify_import is not None
+        and not handoff.skips_running_verify()
+    ):
+        running_has_app = _installed(Path(host.executable), spec, root, dict(host.env), host.run)
 
     if running >= spec.required and running_has_app:
         if continuation is not None:
-            host.env[spec.env_var] = host.executable
-            return continuation(parsed.cleaned)
-        if _handed_off(spec, host):
-            return _outcome(
-                "missing_continuation",
-                spec,
-                interpreter=host.executable,
-                required=f">={floor_text(spec.required)}",
-                pin=spec.pin,
-                env_var=spec.env_var,
-                handed_off=True,
-                detail=(
-                    "the running interpreter already meets the floor and no continuation "
-                    "is configured; pass BootstrapSpec.package_main (or main_fn) so setup "
-                    "can continue in-process instead of re-executing this entry point"
-                ),
-            ).emit(host)
-        return _exec_handoff(host, Path(host.executable), root, spec, parsed.cleaned)
+            return handoff.continue_in_process(continuation, parsed.cleaned)
+        if handoff.has_prior_handoff():
+            return handoff.missing_continuation()
+        return handoff.exec(Path(host.executable), root, parsed.cleaned)
 
     venv_state = _inspect_venv(root, spec, host)
     if venv_state.status == "ready":
-        return _exec_handoff(host, venv_state.python, root, spec, parsed.cleaned)
+        return handoff.exec(venv_state.python, root, parsed.cleaned)
 
     if not parsed.consent:
-        if venv_state.status == "needs_repair" and venv_state.version is not None:
-            return _outcome(
-                "needs_install",
-                spec,
-                interpreter=str(venv_state.python),
-                python_version=format_version(venv_state.version),
-                required=f">={floor_text(spec.required)}",
-                pin=spec.pin,
-                needs_consent=True,
-                card=spec.repair_card,
-                next=_next_command(root, spec, host),
-            ).emit(host)
-        if running >= spec.required and spec.verify_import is not None:
-            return _outcome(
-                "needs_install",
-                spec,
-                interpreter=host.executable,
-                python_version=format_version(running),
-                required=f">={floor_text(spec.required)}",
-                pin=spec.pin,
-                needs_consent=True,
-                card=spec.repair_card,
-                next=_next_command(root, spec, host),
-            ).emit(host)
-        return _outcome(
-            "python_too_old",
-            spec,
-            found=format_version(running),
-            required=f">={floor_text(spec.required)}",
-            pin=spec.pin,
-            needs_consent=True,
-            card=spec.card,
-            next=_next_command(root, spec, host),
-        ).emit(host)
+        return _consent_card_outcome(root, spec, host, running, venv_state).emit(host)
 
-    provisioned = _provision_outcome(root, spec, host, venv_state=venv_state)
+    provisioned = _provision_outcome(
+        root, spec, host, venv_state=venv_state, uv_pinned=uv is not None
+    )
     if provisioned.code != 0:
         return provisioned.emit(host)
-    return _exec_handoff(
-        host, Path(str(provisioned.payload["interpreter"])), root, spec, parsed.cleaned
-    )
+    return handoff.exec(Path(str(provisioned.payload["interpreter"])), root, parsed.cleaned)
