@@ -916,26 +916,40 @@ def _read_capped_stream(stream: IO[bytes], *, label: str = "extracted binary") -
     return b"".join(chunks)
 
 
-def _fallback_ssl_context(exc: Exception) -> Any | None:
+def _fallback_ssl_context(
+    exc: Exception,
+    *,
+    env: Mapping[str, str] | None = None,
+    is_windows: bool | None = None,
+    ca_bundles: tuple[str, ...] = _SYSTEM_CA_BUNDLES,
+) -> Any | None:
     """Return a system-CA SSLContext for POSIX Pythons lacking default CA config."""
 
     ssl_mod = _lazy("ssl")
     if not isinstance(getattr(exc, "reason", None), ssl_mod.SSLCertVerificationError):
         return None
-    if os.name == "nt":
+    if os.name == "nt" if is_windows is None else is_windows:
         return None
     paths = ssl_mod.get_default_verify_paths()
     if paths.cafile is not None or paths.capath is not None:
         return None
-    if os.environ.get(paths.openssl_cafile_env) or os.environ.get(paths.openssl_capath_env):
+    active_env = os.environ if env is None else env
+    if active_env.get(paths.openssl_cafile_env) or active_env.get(paths.openssl_capath_env):
         return None
-    for candidate in _SYSTEM_CA_BUNDLES:
+    for candidate in ca_bundles:
         if Path(candidate).is_file():
             return ssl_mod.create_default_context(cafile=candidate)
     return None
 
 
-def _download_https(url: str, timeout: int) -> bytes:
+def _download_https(
+    url: str,
+    timeout: int,
+    *,
+    env: Mapping[str, str] | None = None,
+    is_windows: bool | None = None,
+    ca_bundles: tuple[str, ...] = _SYSTEM_CA_BUNDLES,
+) -> bytes:
     """Download an HTTPS URL into memory up to ``_MAX_UV_ARCHIVE_BYTES``."""
 
     urllib_mod = _lazy("urllib")
@@ -948,7 +962,12 @@ def _download_https(url: str, timeout: int) -> bytes:
         with urllib_mod.request.urlopen(request, timeout=timeout) as response:
             return _read_capped_stream(response, label="downloaded archive")
     except urllib_mod.error.URLError as exc:
-        ctx = _fallback_ssl_context(exc)
+        ctx = _fallback_ssl_context(
+            exc,
+            env=env,
+            is_windows=is_windows,
+            ca_bundles=ca_bundles,
+        )
         if ctx is None:
             raise
         with urllib_mod.request.urlopen(request, timeout=timeout, context=ctx) as response:
@@ -1253,7 +1272,7 @@ class _RealHost:
         return _current_platform_key()
 
     def download(self, url: str, timeout: int) -> bytes:
-        return _download_https(url, timeout)
+        return _download_https(url, timeout, env=self.env, is_windows=self.is_windows)
 
     def run(
         self, command: list[str], cwd: Path, env: dict[str, str], timeout: int

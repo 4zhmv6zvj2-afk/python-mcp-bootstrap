@@ -205,13 +205,21 @@ def test_bootstrap_ps1_structural_and_security_contract() -> None:
     assert native_fn_match is not None
     native_fn_body = native_fn_match.group(0)
     assert '$ErrorActionPreference = "Continue"' in native_fn_body
-    assert "PSNativeCommandUseErrorActionPreference" in native_fn_body
+    assert "$PSNativeCommandUseErrorActionPreference = $false" in native_fn_body
+    assert "$PSNativeCommandUseErrorActionPreference = $prevNative" in native_fn_body
+    assert "$global:LASTEXITCODE = 1" in native_fn_body
     assert "finally" in native_fn_body
     assert "$ErrorActionPreference = $prevEap" in native_fn_body
     assert "& $GoodUv python install $PIN 2>&1" not in text
     assert "Invoke-NativeCapture $GoodUv" in text
     assert '$ErrorActionPreference = "Continue"' in handoff_fn_body
+    assert "$PSNativeCommandUseErrorActionPreference = $false" in handoff_fn_body
+    assert "$PSNativeCommandUseErrorActionPreference = $prevNative" in handoff_fn_body
+    assert "$global:LASTEXITCODE = 1" in handoff_fn_body
     assert '$ErrorActionPreference = "Continue"' in uv_handoff_block
+    assert "$PSNativeCommandUseErrorActionPreference = $false" in uv_handoff_block
+    assert "$PSNativeCommandUseErrorActionPreference = $prevNative" in uv_handoff_block
+    assert "$global:LASTEXITCODE = 1" in uv_handoff_block
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -813,6 +821,7 @@ def test_bootstrap_ps1_handles_uv_stderr_progress_and_redacts_install_errors(
         "echo UV_RUN_OK\r\n"
         "exit /b 0\r\n",
         encoding="ascii",
+        newline="\n",
     )
 
     res = _run_windows_ps(
@@ -842,6 +851,7 @@ def test_bootstrap_ps1_handles_uv_stderr_progress_and_redacts_install_errors(
         "echo https://user:secret@example.com failed 1>&2\r\n"
         "exit /b 1\r\n",
         encoding="ascii",
+        newline="\n",
     )
     fail_res = _run_windows_ps(
         ps_copy,
@@ -877,6 +887,7 @@ def test_bootstrap_ps1_probe_python_version_tolerates_stderr_warning(tmp_path: P
         "echo 3.15.2\r\n"
         "exit /b 0\r\n",
         encoding="ascii",
+        newline="\n",
     )
 
     res = _run_windows_ps(

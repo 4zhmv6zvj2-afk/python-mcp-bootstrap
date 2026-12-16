@@ -472,14 +472,6 @@ def test_download_https_retries_with_system_ca_bundle_when_default_unconfigured(
             self.close()
 
     monkeypatch.setattr(
-        core,
-        "_SYSTEM_CA_BUNDLES",
-        (str(tmp_path / "missing.pem"), str(bundle)),
-    )
-    monkeypatch.setattr(core.os, "name", "posix")
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
-    monkeypatch.setattr(
         core.ssl,
         "get_default_verify_paths",
         lambda: SimpleNamespace(
@@ -508,7 +500,14 @@ def test_download_https_retries_with_system_ca_bundle_when_default_unconfigured(
 
     monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
 
-    assert core._download_https("https://example.com/uv.tar.gz", 10) == b"ok-bytes"
+    result = core._download_https(
+        "https://example.com/uv.tar.gz",
+        10,
+        env={},
+        is_windows=False,
+        ca_bundles=(str(tmp_path / "missing.pem"), str(bundle)),
+    )
+    assert result == b"ok-bytes"
     assert created_ca == [str(bundle)]
     assert len(calls) == 2
     assert calls[0]["context"] is None
@@ -516,10 +515,10 @@ def test_download_https_retries_with_system_ca_bundle_when_default_unconfigured(
 
 
 @pytest.mark.parametrize(
-    ("os_name", "cafile", "capath", "env_vars", "has_bundle", "reason"),
+    ("is_windows", "cafile", "capath", "env_vars", "has_bundle", "reason"),
     [
         (
-            "posix",
+            False,
             "/existing/cert.pem",
             None,
             {},
@@ -527,7 +526,15 @@ def test_download_https_retries_with_system_ca_bundle_when_default_unconfigured(
             ssl.SSLCertVerificationError("verify failed"),
         ),
         (
-            "posix",
+            False,
+            None,
+            "/etc/ssl/certs",
+            {},
+            True,
+            ssl.SSLCertVerificationError("verify failed"),
+        ),
+        (
+            False,
             None,
             None,
             {"SSL_CERT_FILE": "/custom/cert.pem"},
@@ -535,7 +542,7 @@ def test_download_https_retries_with_system_ca_bundle_when_default_unconfigured(
             ssl.SSLCertVerificationError("verify failed"),
         ),
         (
-            "posix",
+            False,
             None,
             None,
             {"SSL_CERT_DIR": "/custom/certs"},
@@ -543,7 +550,7 @@ def test_download_https_retries_with_system_ca_bundle_when_default_unconfigured(
             ssl.SSLCertVerificationError("verify failed"),
         ),
         (
-            "posix",
+            False,
             None,
             None,
             {},
@@ -551,7 +558,7 @@ def test_download_https_retries_with_system_ca_bundle_when_default_unconfigured(
             OSError("connection refused"),
         ),
         (
-            "posix",
+            False,
             None,
             None,
             {},
@@ -559,7 +566,7 @@ def test_download_https_retries_with_system_ca_bundle_when_default_unconfigured(
             ssl.SSLCertVerificationError("verify failed"),
         ),
         (
-            "nt",
+            True,
             None,
             None,
             {},
@@ -571,7 +578,7 @@ def test_download_https_retries_with_system_ca_bundle_when_default_unconfigured(
 def test_download_https_refuses_ca_fallback_when_ineligible(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    os_name: str,
+    is_windows: bool,
     cafile: str | None,
     capath: str | None,
     env_vars: dict[str, str],
@@ -582,12 +589,6 @@ def test_download_https_refuses_ca_fallback_when_ineligible(
     if has_bundle:
         bundle.write_text("PEM", encoding="utf-8")
 
-    monkeypatch.setattr(core, "_SYSTEM_CA_BUNDLES", (str(bundle),))
-    monkeypatch.setattr(core.os, "name", os_name)
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
-    for key, val in env_vars.items():
-        monkeypatch.setenv(key, val)
     monkeypatch.setattr(
         core.ssl,
         "get_default_verify_paths",
@@ -615,7 +616,13 @@ def test_download_https_refuses_ca_fallback_when_ineligible(
     monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
 
     with pytest.raises(urllib.error.URLError):
-        core._download_https("https://example.com/uv.tar.gz", 10)
+        core._download_https(
+            "https://example.com/uv.tar.gz",
+            10,
+            env=env_vars,
+            is_windows=is_windows,
+            ca_bundles=(str(bundle),),
+        )
     assert calls == 1
     assert created_ca == []
 

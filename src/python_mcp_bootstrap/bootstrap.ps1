@@ -182,7 +182,7 @@ function Invoke-NativeCapture([string]$ExePath, [string[]]$CommandArgs, [bool]$I
         if ($hasNativePref) {
             $PSNativeCommandUseErrorActionPreference = $false
         }
-        $global:LASTEXITCODE = 0
+        $global:LASTEXITCODE = 1
         if ($IncludeStderr) {
             $raw = & $ExePath @CommandArgs 2>&1
         } else {
@@ -309,6 +309,7 @@ function Invoke-PythonHandoff([string]$PyExe) {
         if ($hasNativePref) {
             $PSNativeCommandUseErrorActionPreference = $false
         }
+        $global:LASTEXITCODE = 1
         & $PyExe $EntrypointPath @RawArgs
         exit $LASTEXITCODE
     } finally {
@@ -631,12 +632,13 @@ $hasNativePref = Test-Path Variable:PSNativeCommandUseErrorActionPreference
 if ($hasNativePref) {
     $prevNative = $PSNativeCommandUseErrorActionPreference
 }
-$prevStarter = $env:MCP_BOOTSTRAP_STARTER
 Push-Location $ROOT
+$prevStarter = $env:MCP_BOOTSTRAP_STARTER
 try {
     $ErrorActionPreference = "Continue"
     if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $false }
     $env:MCP_BOOTSTRAP_STARTER = "ps1"
+    $global:LASTEXITCODE = 1
     & $GoodUv run --no-project --python $PIN $EntrypointPath @RawArgs
     exit $LASTEXITCODE
 } finally {
