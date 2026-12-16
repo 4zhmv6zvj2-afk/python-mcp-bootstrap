@@ -27,10 +27,12 @@ rather than trusted on faith: the source is MIT-licensed, the PyPI wheel and
 sdist are the same code published from this repository, and releases from
 `v0.1.2` onward are checksummed, signed and attested (see
 [release verification](https://github.com/4zhmv6zvj2-afk/python-mcp-bootstrap/blob/main/README.md#verifying-releases)).
-It makes no network calls of its own, has no telemetry, and has no runtime
-dependency on the MCP SDK. After you pass `--install-python`, provisioning runs
-`uv` to download the pinned interpreter and install the app's dependencies from
-the package index you configured.
+It makes no network calls unless you pass `--install-python`; it has no
+telemetry and no runtime dependency on the MCP SDK. After you pass
+`--install-python`, provisioning can download a SHA-256-verified `uv` release
+archive (unless automatic `uv` download is disabled) and then runs `uv` to
+download the pinned interpreter and install the app's dependencies from the
+package index you configured.
 
 ## Do I need this?
 
