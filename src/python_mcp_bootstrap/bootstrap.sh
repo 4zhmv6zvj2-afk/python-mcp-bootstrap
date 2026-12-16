@@ -195,6 +195,7 @@ handoff_python() {
     cleanup
     cd "$ROOT"
     export MCP_BOOTSTRAP_STARTER="sh"
+    if [ -n "${GOOD_UV:-}" ]; then export MCP_BOOTSTRAP_UV="$GOOD_UV"; fi
     exec "$py_exe" "$ROOT/$ENTRYPOINT" "$@"
 }
 
@@ -351,4 +352,5 @@ fi
 cleanup
 cd "$ROOT"
 export MCP_BOOTSTRAP_STARTER="sh"
+export MCP_BOOTSTRAP_UV="$GOOD_UV"
 exec "$GOOD_UV" run --no-project --python "$PIN" "$ROOT/$ENTRYPOINT" "$@"

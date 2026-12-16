@@ -155,7 +155,8 @@ def test_bootstrap_ps1_structural_and_security_contract() -> None:
     assert ".uv-bin" in text and "uv.exe" in text
     assert "LOCALAPPDATA" in text
     assert r"Microsoft\WinGet\Links\uv.exe" in text
-    assert 'Get-Command "uv" -All' in text
+    assert 'Get-Command "uv" -All -CommandType Application' in text
+    assert r"*\microsoft\windowsapps\*" in text.lower()
     assert "Get-FileHash -Algorithm SHA256" in text
     assert "Invoke-WebRequest -UseBasicParsing" in text
     assert "uv_bin_dir" in text.lower() or "UV_BIN_DIR" in text
@@ -175,10 +176,12 @@ def test_bootstrap_ps1_structural_and_security_contract() -> None:
     assert 'next          = ".\\bootstrap.ps1 --install-python"' not in text
 
     # System-Python discovery must not appear in Stage 1.
-    assert "WindowsApps" not in text
+    assert "Test-WindowsStoreStub" not in text
+    assert "windowsapps\\python" not in text.lower()
     assert 'Get-Command "py"' not in text
 
-    # Both handoff paths must save, set ("ps1"), and restore MCP_BOOTSTRAP_STARTER in finally.
+    # Both handoff paths must save, set, and restore MCP_BOOTSTRAP_STARTER and MCP_BOOTSTRAP_UV
+    # in finally, and exit with $handoffExit after finally.
     handoff_fn_match = re.search(
         r"function Invoke-PythonHandoff\b.*?\r?\n\}\r?\n",
         text,
@@ -187,20 +190,38 @@ def test_bootstrap_ps1_structural_and_security_contract() -> None:
     assert handoff_fn_match is not None
     handoff_fn_body = handoff_fn_match.group(0)
     assert "$prevStarter = $env:MCP_BOOTSTRAP_STARTER" in handoff_fn_body
+    assert "$prevUv = $env:MCP_BOOTSTRAP_UV" in handoff_fn_body
     assert '$env:MCP_BOOTSTRAP_STARTER = "ps1"' in handoff_fn_body
+    assert "$env:MCP_BOOTSTRAP_UV = $ResolvedUv" in handoff_fn_body
     assert "$env:MCP_BOOTSTRAP_STARTER = $prevStarter" in handoff_fn_body
+    assert "$env:MCP_BOOTSTRAP_UV = $prevUv" in handoff_fn_body
+    assert "$handoffExit = $LASTEXITCODE" in handoff_fn_body
+    assert "exit $handoffExit" in handoff_fn_body
     assert handoff_fn_body.index("finally") < handoff_fn_body.index(
         "$env:MCP_BOOTSTRAP_STARTER = $prevStarter"
     )
+    assert handoff_fn_body.index("finally") < handoff_fn_body.index(
+        "$env:MCP_BOOTSTRAP_UV = $prevUv"
+    )
+    assert handoff_fn_body.index("Pop-Location") < handoff_fn_body.index("exit $handoffExit")
 
     uv_run_idx = text.index("& $GoodUv run --no-project --python $PIN $EntrypointPath @RawArgs")
-    uv_handoff_block = text[uv_run_idx - 250 :]
+    uv_handoff_block = text[uv_run_idx - 350 :]
     assert "$prevStarter = $env:MCP_BOOTSTRAP_STARTER" in uv_handoff_block
+    assert "$prevUv = $env:MCP_BOOTSTRAP_UV" in uv_handoff_block
     assert '$env:MCP_BOOTSTRAP_STARTER = "ps1"' in uv_handoff_block
+    assert "$env:MCP_BOOTSTRAP_UV = $GoodUv" in uv_handoff_block
     assert "$env:MCP_BOOTSTRAP_STARTER = $prevStarter" in uv_handoff_block
+    assert "$env:MCP_BOOTSTRAP_UV = $prevUv" in uv_handoff_block
+    assert "$handoffExit = $LASTEXITCODE" in uv_handoff_block
+    assert "exit $handoffExit" in uv_handoff_block
     assert uv_handoff_block.index("finally") < uv_handoff_block.index(
         "$env:MCP_BOOTSTRAP_STARTER = $prevStarter"
     )
+    assert uv_handoff_block.index("finally") < uv_handoff_block.index(
+        "$env:MCP_BOOTSTRAP_UV = $prevUv"
+    )
+    assert uv_handoff_block.index("Pop-Location") < uv_handoff_block.index("exit $handoffExit")
 
     # Native commands must run through Invoke-NativeCapture / Continue EAP rather than bare Stop.
     native_fn_match = re.search(
@@ -371,7 +392,8 @@ def test_bootstrap_sh_warm_venv_install_python_tolerates_offline_or_disabled_uv_
         venv_py,
         "#!/bin/sh\n"
         'if [ "$1" = "-c" ]; then echo \'3.15.2\'; exit 0; fi\n'
-        "printf 'WARM_HANDOFF=%s\\n' \"${MCP_BOOTSTRAP_STARTER:-}\"\n",
+        "printf 'WARM_HANDOFF=%s\\n' \"${MCP_BOOTSTRAP_STARTER:-}\"\n"
+        "printf 'WARM_UV=%s\\n' \"${MCP_BOOTSTRAP_UV:-}\"\n",
     )
     script = _copy_starter(project)
     tool_bin = _isolated_tool_bin(tmp_path)
@@ -387,7 +409,7 @@ def test_bootstrap_sh_warm_venv_install_python_tolerates_offline_or_disabled_uv_
         extra_env={"MCP_BOOTSTRAP_NO_UV_DOWNLOAD": "1", "TMPDIR": str(tmp_work)},
     )
     assert res_disabled.returncode == 0, res_disabled.stderr
-    assert res_disabled.stdout.strip() == "WARM_HANDOFF=sh"
+    assert res_disabled.stdout.splitlines() == ["WARM_HANDOFF=sh", "WARM_UV="]
     assert list(tmp_work.iterdir()) == []
 
     # With a failing download on a warm .venv, Stage 1 cleans TMP_WORKDIR and still hands off.
@@ -400,8 +422,20 @@ def test_bootstrap_sh_warm_venv_install_python_tolerates_offline_or_disabled_uv_
         extra_env={"TMPDIR": str(tmp_work)},
     )
     assert res_net.returncode == 0, res_net.stderr
-    assert res_net.stdout.strip() == "WARM_HANDOFF=sh"
+    assert res_net.stdout.splitlines() == ["WARM_HANDOFF=sh", "WARM_UV="]
     assert list(tmp_work.iterdir()) == []
+
+    # When a good uv is present on warm .venv --install-python, MCP_BOOTSTRAP_UV is exported.
+    good_uv = _write_exec(tool_bin / "uv", "#!/bin/sh\necho 'uv 0.13.7'\n")
+    res_uv = _run_sh(
+        script,
+        ["--install-python"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+        extra_env={"TMPDIR": str(tmp_work)},
+    )
+    assert res_uv.returncode == 0, res_uv.stderr
+    assert res_uv.stdout.splitlines() == ["WARM_HANDOFF=sh", f"WARM_UV={good_uv}"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
@@ -646,6 +680,7 @@ def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
         'if [ "$1" = "python" ] && [ "$2" = "install" ]; then exit 0; fi\n'
         'if [ "$1" = "run" ]; then\n'
         "  printf 'RUN_STARTER=%s\\n' \"${MCP_BOOTSTRAP_STARTER:-}\"\n"
+        "  printf 'RUN_UV=%s\\n' \"${MCP_BOOTSTRAP_UV:-}\"\n"
         "  printf 'RUN_OK:%s\\n' \"$*\"\n"
         "  exit 0\n"
         "fi\n"
@@ -689,6 +724,7 @@ def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
         in res.stdout
     )
     assert "RUN_STARTER=sh" in res.stdout
+    assert f"RUN_UV={project / '.uv-bin' / 'uv'}" in res.stdout
 
     logged = uv_log.read_text(encoding="utf-8")
     assert "CMD=python install 3.15" in logged
@@ -706,6 +742,7 @@ def test_bootstrap_sh_install_python_downloads_verifies_extracts_and_hands_off(
     assert res_reuse.returncode == 0, res_reuse.stderr
     assert "RUN_OK:run --no-project --python 3.15" in res_reuse.stdout
     assert "RUN_STARTER=sh" in res_reuse.stdout
+    assert f"RUN_UV={project / '.uv-bin' / 'uv'}" in res_reuse.stdout
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")

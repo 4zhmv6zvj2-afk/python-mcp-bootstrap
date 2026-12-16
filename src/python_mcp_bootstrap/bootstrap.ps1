@@ -148,21 +148,25 @@ if ($ExpectPythonVal) { Emit-FlagMissing }
 
 $EntrypointPath = Join-Path $ROOT $ENTRYPOINT
 
-function Invoke-PythonHandoff([string]$PyExe) {
-    $prevStarter = $env:MCP_BOOTSTRAP_STARTER; $prevEap = $ErrorActionPreference
+function Invoke-PythonHandoff([string]$PyExe, [string]$ResolvedUv = "") {
+    $prevStarter = $env:MCP_BOOTSTRAP_STARTER; $prevUv = $env:MCP_BOOTSTRAP_UV; $prevEap = $ErrorActionPreference
     $hasNativePref = Test-Path Variable:PSNativeCommandUseErrorActionPreference
     if ($hasNativePref) { $prevNative = $PSNativeCommandUseErrorActionPreference }
     Push-Location $ROOT
+    $handoffExit = 1
     try {
-        $env:MCP_BOOTSTRAP_STARTER = "ps1"; $ErrorActionPreference = "Continue"
+        $env:MCP_BOOTSTRAP_STARTER = "ps1"
+        if (-not [string]::IsNullOrWhiteSpace($ResolvedUv)) { $env:MCP_BOOTSTRAP_UV = $ResolvedUv }
+        $ErrorActionPreference = "Continue"
         if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $false }
         $global:LASTEXITCODE = 1
         & $PyExe $EntrypointPath @RawArgs
-        exit $LASTEXITCODE
+        $handoffExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap; if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $prevNative }
-        $env:MCP_BOOTSTRAP_STARTER = $prevStarter; Pop-Location
+        $env:MCP_BOOTSTRAP_STARTER = $prevStarter; $env:MCP_BOOTSTRAP_UV = $prevUv; Pop-Location
     }
+    exit $handoffExit
 }
 
 if ($null -ne $PythonOverride) {
@@ -196,8 +200,11 @@ if (-not $VenvWarm -and -not $InstallPython) {
 $GoodUv = $null; $SeenUv = @{}
 $UvCandidates = New-Object System.Collections.Generic.List[string]
 $UvCandidates.Add((Join-Path (Join-Path $ROOT $UV_BIN_DIR) "uv.exe"))
-foreach ($cmdUv in @(Get-Command "uv" -All -ErrorAction SilentlyContinue)) {
-    if ($null -ne $cmdUv -and -not [string]::IsNullOrWhiteSpace($cmdUv.Source)) { $UvCandidates.Add($cmdUv.Source) }
+foreach ($cmdUv in @(Get-Command "uv" -All -CommandType Application -ErrorAction SilentlyContinue)) {
+    if ($null -ne $cmdUv -and -not [string]::IsNullOrWhiteSpace($cmdUv.Source)) {
+        if ($cmdUv.Source.Replace("/", "\").ToLowerInvariant() -like "*\microsoft\windowsapps\*") { continue }
+        $UvCandidates.Add($cmdUv.Source)
+    }
 }
 $UserProfile = [Environment]::GetFolderPath("UserProfile")
 if (-not [string]::IsNullOrWhiteSpace($UserProfile)) {
@@ -210,6 +217,7 @@ if (-not [string]::IsNullOrWhiteSpace($LocalAppData)) {
 foreach ($cand in $UvCandidates) {
     if ([string]::IsNullOrWhiteSpace($cand) -or $SeenUv.ContainsKey($cand)) { continue }
     $SeenUv[$cand] = $true
+    if ($cand.Replace("/", "\").ToLowerInvariant() -like "*\microsoft\windowsapps\*") { continue }
     $uver = Probe-UvVersion $cand
     if ($null -ne $uver -and (Test-VerGe $uver $UvMinTuple)) { $GoodUv = $cand; break }
 }
@@ -230,7 +238,7 @@ if ($null -eq $GoodUv) {
     $platKey = Get-WindowsPlatformKey
     $canDl = ($noDl -notin @("1", "true", "yes")) -and ($null -ne $platKey) -and $UV_SHA256.ContainsKey($platKey)
     if (-not $canDl) {
-        if ($VenvWarm) { Invoke-PythonHandoff $VenvPython }
+        if ($VenvWarm) { Invoke-PythonHandoff $VenvPython $(if ($null -ne $GoodUv) { $GoodUv } else { "" }) }
         if ($noDl -in @("1", "true", "yes")) { Emit-ErrorReport "needs_uv" "uv is not installed and automatic download is disabled" $UV_INSTALL_TIP; exit 4 }
         Emit-ErrorReport "provision_failed" "unsupported Windows architecture for pinned uv download"; exit 5
     }
@@ -279,7 +287,7 @@ if ($null -eq $GoodUv) {
     finally { if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 
-if ($VenvWarm) { Invoke-PythonHandoff $VenvPython }
+if ($VenvWarm) { Invoke-PythonHandoff $VenvPython $(if ($null -ne $GoodUv) { $GoodUv } else { "" }) }
 
 $env:UV_PYTHON_INSTALL_DIR = (Join-Path $ROOT $PYTHON_DIR); $env:UV_PYTHON_DOWNLOADS = "automatic"
 $env:UV_PYTHON_PREFERENCE = "only-managed"; $env:UV_NO_PROGRESS = "1"
@@ -290,13 +298,14 @@ try {
 
 $prevEap = $ErrorActionPreference; $hasNativePref = Test-Path Variable:PSNativeCommandUseErrorActionPreference
 if ($hasNativePref) { $prevNative = $PSNativeCommandUseErrorActionPreference }
-Push-Location $ROOT; $prevStarter = $env:MCP_BOOTSTRAP_STARTER
+Push-Location $ROOT; $prevStarter = $env:MCP_BOOTSTRAP_STARTER; $prevUv = $env:MCP_BOOTSTRAP_UV; $handoffExit = 1
 try {
     $ErrorActionPreference = "Continue"; if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $false }
-    $env:MCP_BOOTSTRAP_STARTER = "ps1"; $global:LASTEXITCODE = 1
+    $env:MCP_BOOTSTRAP_STARTER = "ps1"; $env:MCP_BOOTSTRAP_UV = $GoodUv; $global:LASTEXITCODE = 1
     & $GoodUv run --no-project --python $PIN $EntrypointPath @RawArgs
-    exit $LASTEXITCODE
+    $handoffExit = $LASTEXITCODE
 } finally {
     $ErrorActionPreference = $prevEap; if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $prevNative }
-    $env:MCP_BOOTSTRAP_STARTER = $prevStarter; Pop-Location
+    $env:MCP_BOOTSTRAP_STARTER = $prevStarter; $env:MCP_BOOTSTRAP_UV = $prevUv; Pop-Location
 }
+exit $handoffExit
