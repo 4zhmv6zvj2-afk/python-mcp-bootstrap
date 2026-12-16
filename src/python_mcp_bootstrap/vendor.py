@@ -7,7 +7,6 @@ manifest.  ``--check`` verifies an existing copy without writing anything.
 from __future__ import annotations
 
 import argparse
-import ast
 import hashlib
 import json
 import os
@@ -33,6 +32,24 @@ def _pkg_dir(source_root: Path | None = None) -> Path:
     return Path(source_root) / "src" / "python_mcp_bootstrap"
 
 
+def _checkout_root(source_root: Path | None = None) -> Path | None:
+    """Return the Git checkout root when running from a source tree, else ``None``."""
+
+    if source_root is not None:
+        return Path(source_root)
+    if PACKAGE_DIR.parent.name == "src":
+        return PACKAGE_DIR.parents[1]
+    return None
+
+
+def _valid_commit(value: object) -> str | None:
+    """Return ``value`` if it is a 40-character lowercase Git SHA, else ``None``."""
+
+    if isinstance(value, str) and _COMMIT_HEX_RE.fullmatch(value):
+        return value
+    return None
+
+
 def package_version(root: Path | None = None) -> str:
     """Read the package version without importing the package."""
 
@@ -46,12 +63,9 @@ def package_version(root: Path | None = None) -> str:
 def git_commit(root: Path | None = None) -> str:
     """Return the current commit, or ``unknown`` outside a Git checkout."""
 
-    if root is None:
-        if PACKAGE_DIR.parent.name != "src":
-            return "unknown"
-        target = PACKAGE_DIR.parents[1]
-    else:
-        target = Path(root)
+    target = _checkout_root(root)
+    if target is None:
+        return "unknown"
     try:
         result = subprocess.run(
             ["git", "-C", str(target), "rev-parse", "HEAD"],
@@ -61,7 +75,9 @@ def git_commit(root: Path | None = None) -> str:
         )
     except OSError:
         return "unknown"
-    return result.stdout.strip() if result.returncode == 0 else "unknown"
+    if result.returncode != 0:
+        return "unknown"
+    return _valid_commit(result.stdout.strip()) or "unknown"
 
 
 def _read_build_meta(pkg_dir: Path) -> str | None:
@@ -74,20 +90,10 @@ def _read_build_meta(pkg_dir: Path) -> str | None:
         return None
     if not isinstance(payload, dict):
         return None
-    commit = payload.get("commit")
-    if isinstance(commit, str) and _COMMIT_HEX_RE.fullmatch(commit):
-        return commit
-    return None
+    return _valid_commit(payload.get("commit"))
 
 
 def _resolve_commit(pkg_dir: Path, source_root: Path | None) -> str:
-    if source_root is None:
-        if PACKAGE_DIR.parent.name == "src":
-            commit = git_commit(PACKAGE_DIR.parents[1])
-            if commit != "unknown":
-                return commit
-        return _read_build_meta(PACKAGE_DIR) or "unknown"
-
     commit = git_commit(source_root)
     if commit != "unknown":
         return commit
@@ -105,6 +111,31 @@ def sha256(path: Path) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class VendoredFile:
+    """One planned file to vendor and verify inside a consumer target."""
+
+    path: Path
+    manifest_key: str
+    data: bytes
+    sha256: str
+    mode: int | None = None
+    is_core: bool = False
+    label: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class VendorPlan:
+    """Validated, immutable vendoring plan of files and expected manifest."""
+
+    target: Path
+    dest_path: Path
+    manifest_path: Path
+    files: tuple[VendoredFile, ...]
+    manifest: dict[str, Any]
+    include_files_map: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class SourceSnapshot:
     """Single-read immutable capture of the vendored core, starters, and metadata."""
 
@@ -115,6 +146,7 @@ class SourceSnapshot:
     commit: str
     source: str
     starters: dict[str, tuple[bytes, str]] = field(default_factory=dict)
+    pkg_dir: Path = PACKAGE_DIR
 
     @classmethod
     def load(
@@ -143,6 +175,7 @@ class SourceSnapshot:
             commit=_resolve_commit(pkg_dir, source_root),
             source=source,
             starters=starters,
+            pkg_dir=pkg_dir,
         )
 
     def manifest(
@@ -163,6 +196,93 @@ class SourceSnapshot:
         if files is not None:
             payload["files"] = files
         return payload
+
+    def plan(
+        self,
+        target: Path,
+        dest: str,
+        *,
+        with_starters: bool = False,
+        starters_dir: str | None = None,
+    ) -> VendorPlan:
+        """Build and validate a unified vendoring plan inside ``target``."""
+
+        resolved_target = Path(target).resolve()
+        dest_path = _resolve_in_target(resolved_target, dest, field_name="dest")
+        manifest_path = dest_path.with_name(MANIFEST_NAME)
+        try:
+            manifest_path.relative_to(resolved_target)
+        except ValueError as exc:
+            raise ValueError("dest must name a file inside target") from exc
+
+        planned: list[VendoredFile] = [
+            VendoredFile(
+                path=dest_path,
+                manifest_key=dest_path.relative_to(resolved_target).as_posix(),
+                data=self.data,
+                sha256=self.sha256,
+                mode=None,
+                is_core=True,
+                label="the source core",
+            )
+        ]
+
+        starter_target_dir: Path | None = None
+        if starters_dir is not None:
+            starter_target_dir = _resolve_in_target(
+                resolved_target, starters_dir, field_name="starters_dir"
+            )
+        elif with_starters:
+            starter_target_dir = dest_path.parent
+
+        if starter_target_dir is not None:
+            starter_rel_dir = starter_target_dir.relative_to(resolved_target)
+            for starter_name in STARTER_FILES:
+                if starter_name not in self.starters:
+                    raise FileNotFoundError(
+                        f"missing starter script in source: {self.pkg_dir / starter_name}"
+                    )
+                starter_bytes, starter_digest = self.starters[starter_name]
+                starter_path = _resolve_in_target(
+                    resolved_target,
+                    (starter_rel_dir / starter_name).as_posix(),
+                    field_name=f"starter path {starter_name}",
+                )
+                planned.append(
+                    VendoredFile(
+                        path=starter_path,
+                        manifest_key=starter_path.relative_to(resolved_target).as_posix(),
+                        data=starter_bytes,
+                        sha256=starter_digest,
+                        mode=0o755 if starter_name.endswith(".sh") else None,
+                        is_core=False,
+                        label=f"source {starter_name}",
+                    )
+                )
+
+        seen_paths: set[Path] = set()
+        for entry in planned:
+            if entry.path == manifest_path:
+                if entry.is_core:
+                    raise ValueError("dest must not be the manifest file")
+                raise ValueError(f"starter path collides with {entry.path.name}")
+            if entry.path in seen_paths:
+                raise ValueError(f"starter path collides with {entry.path.name}")
+            seen_paths.add(entry.path)
+
+        include_files_map = starter_target_dir is not None
+        manifest_files = (
+            {entry.manifest_key: entry.sha256 for entry in planned} if include_files_map else None
+        )
+        expected_manifest = self.manifest(dest_path.name, files=manifest_files)
+        return VendorPlan(
+            target=resolved_target,
+            dest_path=dest_path,
+            manifest_path=manifest_path,
+            files=tuple(planned),
+            manifest=expected_manifest,
+            include_files_map=include_files_map,
+        )
 
 
 def _atomic_write(path: Path, data: bytes, *, mode: int | None = None) -> None:
@@ -187,50 +307,39 @@ def _resolve_in_target(target: Path, rel: str, *, field_name: str) -> Path:
     return resolved
 
 
-def _check_existing(
-    dest_path: Path,
-    manifest_path: Path,
-    expected: dict[str, Any],
-    source_digest: str,
-    *,
-    starter_checks: list[tuple[Path, str, str]] | None = None,
-) -> list[str]:
+def _check_existing(plan: VendorPlan) -> list[str]:
     errors: list[str] = []
-    if not dest_path.is_file():
-        errors.append(f"missing vendored file: {dest_path}")
-    if not manifest_path.is_file():
-        errors.append(f"missing manifest: {manifest_path}")
-    for starter_path, _rel_key, _expected_digest in starter_checks or ():
-        if not starter_path.is_file():
-            errors.append(f"missing vendored file: {starter_path}")
+    for entry in plan.files:
+        if not entry.path.is_file():
+            errors.append(f"missing vendored file: {entry.path}")
+    if not plan.manifest_path.is_file():
+        errors.append(f"missing manifest: {plan.manifest_path}")
     if errors:
         return errors
 
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = json.loads(plan.manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         return [f"unreadable manifest: {exc}"]
     if not isinstance(manifest, dict):
         return ["manifest is not a JSON object"]
 
-    for key, value in expected.items():
+    for key, value in plan.manifest.items():
         if manifest.get(key) != value:
             errors.append(f"manifest {key} is {manifest.get(key)!r}, expected {value!r}")
 
-    actual_digest = sha256(dest_path)
-    if actual_digest != source_digest:
-        errors.append("vendored file differs from the source core")
-    if manifest.get("sha256") != actual_digest:
-        errors.append("manifest sha256 does not match the vendored file")
-
     raw_files = manifest.get("files")
     manifest_files: dict[str, Any] = raw_files if isinstance(raw_files, dict) else {}
-    for starter_path, rel_key, expected_digest in starter_checks or ():
-        starter_digest = sha256(starter_path)
-        if starter_digest != expected_digest:
-            errors.append(f"vendored file differs from source {starter_path.name}")
-        if manifest_files.get(rel_key) != starter_digest:
-            errors.append(f"manifest files[{rel_key!r}] does not match {starter_path.name}")
+    for entry in plan.files:
+        actual_digest = sha256(entry.path)
+        if actual_digest != entry.sha256:
+            errors.append(f"vendored file differs from {entry.label}")
+        if entry.is_core and manifest.get("sha256") != actual_digest:
+            errors.append("manifest sha256 does not match the vendored file")
+        if plan.include_files_map and manifest_files.get(entry.manifest_key) != actual_digest:
+            errors.append(
+                f"manifest files[{entry.manifest_key!r}] does not match {entry.path.name}"
+            )
     return errors
 
 
@@ -251,208 +360,48 @@ def vendor(
     writing.  Paths that escape ``target`` are rejected.
     """
 
-    target = Path(target).resolve()
-    dest_path = _resolve_in_target(target, dest, field_name="dest")
-    if dest_path.name == MANIFEST_NAME:
-        raise ValueError("dest must not be the manifest file")
-
-    starter_target_dir: Path | None = None
-    if starters_dir is not None:
-        starter_target_dir = _resolve_in_target(target, starters_dir, field_name="starters_dir")
-    elif with_starters:
-        starter_target_dir = dest_path.parent
-
-    pkg_dir = _pkg_dir(source_root)
     snapshot = SourceSnapshot.load(source_root, tag=tag, source=source)
-    manifest_path = dest_path.with_name(MANIFEST_NAME)
-
-    starter_targets: list[tuple[str, Path, str, bytes, str]] = []
-    manifest_files: dict[str, str] | None = None
-    if starter_target_dir is not None:
-        manifest_files = {
-            dest_path.relative_to(target).as_posix(): snapshot.sha256,
-        }
-        for starter_name in STARTER_FILES:
-            if starter_name not in snapshot.starters:
-                raise FileNotFoundError(
-                    f"missing starter script in source: {pkg_dir / starter_name}"
-                )
-            starter_bytes, starter_digest = snapshot.starters[starter_name]
-            starter_path = (starter_target_dir / starter_name).resolve()
-            try:
-                rel_key = starter_path.relative_to(target).as_posix()
-            except ValueError as exc:
-                raise ValueError(f"starter path {starter_name} must stay inside target") from exc
-            if starter_path in {dest_path, manifest_path}:
-                raise ValueError(f"starter path collides with {starter_path.name}")
-            manifest_files[rel_key] = starter_digest
-            starter_targets.append(
-                (starter_name, starter_path, rel_key, starter_bytes, starter_digest)
-            )
-
-    expected = snapshot.manifest(dest_path.name, files=manifest_files)
+    plan = snapshot.plan(
+        target,
+        dest,
+        with_starters=with_starters,
+        starters_dir=starters_dir,
+    )
 
     if check:
-        starter_checks = [
-            (starter_path, rel_key, starter_digest)
-            for _name, starter_path, rel_key, _bytes, starter_digest in starter_targets
-        ]
-        errors = _check_existing(
-            dest_path,
-            manifest_path,
-            expected,
-            snapshot.sha256,
-            starter_checks=starter_checks,
-        )
+        errors = _check_existing(plan)
         return {
             "ok": not errors,
             "check": True,
-            "path": str(dest_path),
-            "manifest": str(manifest_path),
+            "path": str(plan.dest_path),
+            "manifest": str(plan.manifest_path),
             "errors": errors,
         }
 
-    if target.exists() and not target.is_dir():
-        raise NotADirectoryError(str(target))
-    target.mkdir(parents=True, exist_ok=True)
-    changed = not dest_path.is_file() or dest_path.read_bytes() != snapshot.data
-    _atomic_write(dest_path, snapshot.data)
+    if plan.target.exists() and not plan.target.is_dir():
+        raise NotADirectoryError(str(plan.target))
+    plan.target.mkdir(parents=True, exist_ok=True)
+    changed = False
     written_starters: list[str] = []
-    for starter_name, starter_path, _rel_key, starter_bytes, _digest in starter_targets:
-        if not starter_path.is_file() or starter_path.read_bytes() != starter_bytes:
+    for entry in plan.files:
+        if not entry.path.is_file() or entry.path.read_bytes() != entry.data:
             changed = True
-        mode = 0o755 if starter_name.endswith(".sh") else None
-        _atomic_write(starter_path, starter_bytes, mode=mode)
-        written_starters.append(str(starter_path))
+        _atomic_write(entry.path, entry.data, mode=entry.mode)
+        if not entry.is_core:
+            written_starters.append(str(entry.path))
     _atomic_write(
-        manifest_path,
-        (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        plan.manifest_path,
+        (json.dumps(plan.manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
     )
     return {
         "ok": True,
         "check": False,
-        "path": str(dest_path),
-        "manifest": str(manifest_path),
+        "path": str(plan.dest_path),
+        "manifest": str(plan.manifest_path),
         "starters": written_starters,
         "changed": changed,
-        "data": expected,
+        "data": plan.manifest,
     }
-
-
-def _extract_core_constants(core_path: Path) -> dict[str, Any]:
-    tree = ast.parse(core_path.read_text(encoding="utf-8"), filename=str(core_path))
-    values: dict[str, Any] = {}
-    for node in tree.body:
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-        ):
-            name = node.targets[0].id
-            if name in {"PIN", "UV_VERSION", "UV_DOWNLOAD_BASE"}:
-                values[name] = ast.literal_eval(node.value)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            name = node.target.id
-            if name in {"REQUIRED", "UV_MIN_FOR_PIN", "UV_SHA256"} and node.value is not None:
-                values[name] = ast.literal_eval(node.value)
-    return values
-
-
-def _extract_shell_vars(sh_path: Path) -> dict[str, str]:
-    found: dict[str, str] = {}
-    for line in sh_path.read_text(encoding="utf-8").splitlines():
-        match = re.match(r'^([A-Z0-9_]+)="([^"]*)"$', line.strip())
-        if match:
-            found[match.group(1)] = match.group(2)
-        default_match = re.match(
-            r'^(PIN|REQUIRED)="\$\{MCP_BOOTSTRAP_[A-Z]+:-\$\{[A-Z]+:-([^}]+)\}\}"$',
-            line.strip(),
-        )
-        if default_match:
-            found[default_match.group(1)] = default_match.group(2)
-    return found
-
-
-def _extract_ps1_vars(ps1_path: Path) -> dict[str, Any]:
-    text = ps1_path.read_text(encoding="utf-8")
-    found: dict[str, Any] = {}
-    for name in ("UV_VERSION", "UV_MIN_FOR_PIN", "UV_DOWNLOAD_BASE"):
-        match = re.search(rf'^\${name}\s*=\s*"([^"]*)"', text, re.MULTILINE)
-        if match:
-            found[name] = match.group(1)
-    for key_var in ("PIN", "REQUIRED"):
-        match = re.search(
-            rf'^\${key_var}\s*=\s*Get-BootstrapDefault\s+"[^"]+"\s+"[^"]+"\s+"([^"]+)"',
-            text,
-            re.MULTILINE,
-        )
-        if match:
-            found[key_var] = match.group(1)
-    sha_map: dict[str, tuple[str, str]] = {}
-    for match in re.finditer(
-        r'"(windows-[a-z0-9_]+)"\s*=\s*@\("([^"]+)",\s*"([0-9a-f]{64})"\)',
-        text,
-    ):
-        sha_map[match.group(1)] = (match.group(2), match.group(3))
-    found["UV_SHA256"] = sha_map
-    return found
-
-
-def check_uv_manifest_sync(source_root: Path | None = None) -> list[str]:
-    """Verify pinned uv manifest and floor/pin defaults match across core, sh, and ps1."""
-
-    pkg_dir = _pkg_dir(source_root)
-    core_vals = _extract_core_constants(pkg_dir / "core.py")
-    sh_vals = _extract_shell_vars(pkg_dir / "bootstrap.sh")
-    ps1_vals = _extract_ps1_vars(pkg_dir / "bootstrap.ps1")
-
-    errors: list[str] = []
-    req = core_vals["REQUIRED"]
-    core_floor = f"{req[0]}.{req[1]}" if req[2] == 0 else f"{req[0]}.{req[1]}.{req[2]}"
-    uv_min = core_vals["UV_MIN_FOR_PIN"]
-    core_uv_min = f"{uv_min[0]}.{uv_min[1]}.{uv_min[2]}"
-
-    for label, vals in (("bootstrap.sh", sh_vals), ("bootstrap.ps1", ps1_vals)):
-        if vals.get("PIN") != core_vals["PIN"]:
-            errors.append(f"{label} PIN {vals.get('PIN')!r} != core {core_vals['PIN']!r}")
-        if vals.get("REQUIRED") != core_floor:
-            errors.append(f"{label} REQUIRED {vals.get('REQUIRED')!r} != core {core_floor!r}")
-        if vals.get("UV_VERSION") != core_vals["UV_VERSION"]:
-            errors.append(
-                f"{label} UV_VERSION {vals.get('UV_VERSION')!r} != core {core_vals['UV_VERSION']!r}"
-            )
-        if vals.get("UV_MIN_FOR_PIN") != core_uv_min:
-            errors.append(
-                f"{label} UV_MIN_FOR_PIN {vals.get('UV_MIN_FOR_PIN')!r} != core {core_uv_min!r}"
-            )
-        if vals.get("UV_DOWNLOAD_BASE") != core_vals["UV_DOWNLOAD_BASE"]:
-            errors.append(
-                f"{label} UV_DOWNLOAD_BASE {vals.get('UV_DOWNLOAD_BASE')!r} "
-                f"!= core {core_vals['UV_DOWNLOAD_BASE']!r}"
-            )
-
-    uv_sha256: dict[str, tuple[str, str]] = core_vals["UV_SHA256"]
-    sh_platforms = {
-        "darwin-arm64": "DARWIN_ARM64",
-        "darwin-x86_64": "DARWIN_X86_64",
-        "linux-x86_64": "LINUX_X86_64",
-        "linux-aarch64": "LINUX_AARCH64",
-    }
-    for plat, suffix in sh_platforms.items():
-        expected_pair = uv_sha256[plat]
-        actual_pair = (
-            sh_vals.get(f"UV_ARCHIVE_{suffix}"),
-            sh_vals.get(f"UV_SHA256_{suffix}"),
-        )
-        if actual_pair != expected_pair:
-            errors.append(f"bootstrap.sh {plat} {actual_pair!r} != core {expected_pair!r}")
-
-    ps1_sha = ps1_vals.get("UV_SHA256", {})
-    for plat in ("windows-x86_64", "windows-arm64"):
-        if ps1_sha.get(plat) != uv_sha256[plat]:
-            errors.append(f"bootstrap.ps1 {plat} {ps1_sha.get(plat)!r} != core {uv_sha256[plat]!r}")
-
-    return errors
 
 
 def main(argv: list[str] | None = None, *, source_root: Path | None = None) -> int:
