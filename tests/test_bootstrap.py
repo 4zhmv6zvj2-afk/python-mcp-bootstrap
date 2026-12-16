@@ -6,9 +6,11 @@ import hashlib
 import io
 import json
 import os
+import ssl
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import zipfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -1903,6 +1905,76 @@ def test_provision_downloads_verifies_and_extracts_uv_when_missing(
     installed_uv = tmp_path / ".uv-bin" / exe_name
     assert installed_uv.is_file()
     assert runner.calls[0][0][0] == str(installed_uv)
+
+
+def test_provision_retries_uv_download_with_system_ca_bundle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    archive = _make_tar_gz([("uv-aarch64-apple-darwin/uv", b"fake-uv-bin", 0)])
+    digest = hashlib.sha256(archive).hexdigest()
+    bundle = tmp_path / "cert.pem"
+    bundle.write_text("PEM", encoding="utf-8")
+
+    class FakeResponse(io.BytesIO):
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+    monkeypatch.setattr(
+        core.ssl,
+        "get_default_verify_paths",
+        lambda: SimpleNamespace(
+            cafile=None,
+            capath=None,
+            openssl_cafile_env="SSL_CERT_FILE",
+            openssl_capath_env="SSL_CERT_DIR",
+        ),
+    )
+    fake_ctx = object()
+    created_ca: list[str | None] = []
+    monkeypatch.setattr(
+        core.ssl,
+        "create_default_context",
+        lambda *, cafile=None: created_ca.append(cafile) or fake_ctx,
+    )
+
+    contexts: list[object] = []
+
+    def fake_urlopen(_req: Any, *, timeout: int, context: object = None) -> FakeResponse:
+        contexts.append(context)
+        if context is None:
+            raise urllib.error.URLError(ssl.SSLCertVerificationError("missing CA"))
+        return FakeResponse(archive)
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
+
+    host = FakeHost(
+        uv=None,
+        is_windows=False,
+        platform_key="darwin-arm64",
+        uv_manifest={"darwin-arm64": ("uv-aarch64-apple-darwin.tar.gz", digest)},
+        download_fn=lambda url, timeout: core._download_https(
+            url,
+            timeout,
+            env={},
+            is_windows=False,
+            ca_bundles=(str(bundle),),
+        ),
+        run=RunRecorder(),
+        probe=lambda _exe: (3, 15, 2),
+    )
+
+    result = provision(tmp_path, _spec(), _host=host)
+
+    assert result["ok"] is True
+    assert created_ca == [str(bundle)]
+    assert contexts == [None, fake_ctx]
+    installed_uv = tmp_path / ".uv-bin" / "uv"
+    assert installed_uv.is_file()
+    assert installed_uv.read_bytes() == b"fake-uv-bin"
 
 
 def test_provision_replaces_old_uv_with_pinned_download(tmp_path: Path) -> None:

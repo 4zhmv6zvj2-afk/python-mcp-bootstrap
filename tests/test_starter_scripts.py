@@ -196,6 +196,31 @@ def test_bootstrap_ps1_structural_and_security_contract() -> None:
         "$env:MCP_BOOTSTRAP_STARTER = $prevStarter"
     )
 
+    # Native commands must run through Invoke-NativeCapture / Continue EAP rather than bare Stop.
+    native_fn_match = re.search(
+        r"function Invoke-NativeCapture\b.*?\r?\n\}\r?\n",
+        text,
+        re.DOTALL,
+    )
+    assert native_fn_match is not None
+    native_fn_body = native_fn_match.group(0)
+    assert '$ErrorActionPreference = "Continue"' in native_fn_body
+    assert "$PSNativeCommandUseErrorActionPreference = $false" in native_fn_body
+    assert "$PSNativeCommandUseErrorActionPreference = $prevNative" in native_fn_body
+    assert "$global:LASTEXITCODE = 1" in native_fn_body
+    assert "finally" in native_fn_body
+    assert "$ErrorActionPreference = $prevEap" in native_fn_body
+    assert "& $GoodUv python install $PIN 2>&1" not in text
+    assert "Invoke-NativeCapture $GoodUv" in text
+    assert '$ErrorActionPreference = "Continue"' in handoff_fn_body
+    assert "$PSNativeCommandUseErrorActionPreference = $false" in handoff_fn_body
+    assert "$PSNativeCommandUseErrorActionPreference = $prevNative" in handoff_fn_body
+    assert "$global:LASTEXITCODE = 1" in handoff_fn_body
+    assert '$ErrorActionPreference = "Continue"' in uv_handoff_block
+    assert "$PSNativeCommandUseErrorActionPreference = $false" in uv_handoff_block
+    assert "$PSNativeCommandUseErrorActionPreference = $prevNative" in uv_handoff_block
+    assert "$global:LASTEXITCODE = 1" in uv_handoff_block
+
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")
 def test_bootstrap_sh_passes_sh_syntax_and_optional_shellcheck() -> None:
@@ -730,7 +755,150 @@ def test_bootstrap_sh_redacts_credentials_in_error_details(tmp_path: Path) -> No
 
 
 def _find_powershell() -> str | None:
+    if os.name == "nt":
+        return shutil.which("powershell") or shutil.which("pwsh")
     return shutil.which("pwsh") or shutil.which("powershell")
+
+
+def _run_windows_ps(
+    script: Path,
+    args: list[str],
+    *,
+    tool_bin: Path,
+    home: Path,
+    local_appdata: Path,
+) -> subprocess.CompletedProcess[str]:
+    ps = _find_powershell()
+    if ps is None:
+        pytest.skip("PowerShell is not installed on this host")
+    sys32 = os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32")
+    env = os.environ.copy()
+    env.pop("MCP_BOOTSTRAP_ROOT", None)
+    env["PATH"] = f"{tool_bin};{sys32}"
+    env["USERPROFILE"] = str(home)
+    env["LOCALAPPDATA"] = str(local_appdata)
+    return subprocess.run(
+        [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *args],
+        cwd=str(script.parent),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell native stderr behavior tests")
+def test_bootstrap_ps1_handles_uv_stderr_progress_and_redacts_install_errors(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "ps-uv-ok"
+    project.mkdir()
+    ps_copy = project / "bootstrap.ps1"
+    shutil.copyfile(BOOTSTRAP_PS1, ps_copy)
+    tool_bin = tmp_path / "tool-bin"
+    tool_bin.mkdir()
+    uv_cmd = tool_bin / "uv.cmd"
+    uv_cmd.write_text(
+        "@echo off\r\n"
+        'if "%~1"=="--version" goto do_version\r\n'
+        'if "%~1"=="python" goto do_python\r\n'
+        'if "%~1"=="run" goto do_run\r\n'
+        "exit /b 1\r\n"
+        ":do_version\r\n"
+        "echo warning: uv stub stderr 1>&2\r\n"
+        "echo uv 0.13.7\r\n"
+        "exit /b 0\r\n"
+        ":do_python\r\n"
+        'if "%~2"=="find" exit /b 2\r\n'
+        'if "%~2"=="install" goto do_install\r\n'
+        "exit /b 1\r\n"
+        ":do_install\r\n"
+        "echo Downloading cpython-3.15.2-windows-x86_64-none (download) (23.3MiB) 1>&2\r\n"
+        "exit /b 0\r\n"
+        ":do_run\r\n"
+        "echo uv run stderr ok 1>&2\r\n"
+        "echo UV_RUN_OK\r\n"
+        "exit /b 0\r\n",
+        encoding="ascii",
+        newline="\n",
+    )
+
+    res = _run_windows_ps(
+        ps_copy,
+        ["--install-python"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+        local_appdata=tmp_path / "localappdata",
+    )
+    assert res.returncode == 0, res.stderr
+    assert "UV_RUN_OK" in res.stdout
+
+    # On failure, stderr text must be preserved in detail and credentials redacted.
+    uv_cmd.write_text(
+        "@echo off\r\n"
+        'if "%~1"=="--version" goto do_version\r\n'
+        'if "%~1"=="python" goto do_python\r\n'
+        "exit /b 1\r\n"
+        ":do_version\r\n"
+        "echo uv 0.13.7\r\n"
+        "exit /b 0\r\n"
+        ":do_python\r\n"
+        'if "%~2"=="find" exit /b 2\r\n'
+        'if "%~2"=="install" goto do_install\r\n'
+        "exit /b 1\r\n"
+        ":do_install\r\n"
+        "echo https://user:secret@example.com failed 1>&2\r\n"
+        "exit /b 1\r\n",
+        encoding="ascii",
+        newline="\n",
+    )
+    fail_res = _run_windows_ps(
+        ps_copy,
+        ["--install-python"],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+        local_appdata=tmp_path / "localappdata",
+    )
+    assert fail_res.returncode == 5, fail_res.stderr
+    report = json.loads(fail_res.stdout)
+    assert report["reason"] == "provision_failed"
+    assert "secret" not in report["detail"]
+    assert "https://***@example.com failed" in report["detail"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell native stderr behavior tests")
+def test_bootstrap_ps1_probe_python_version_tolerates_stderr_warning(tmp_path: Path) -> None:
+    project = tmp_path / "ps-py-probe"
+    project.mkdir()
+    ps_copy = project / "bootstrap.ps1"
+    shutil.copyfile(BOOTSTRAP_PS1, ps_copy)
+    tool_bin = tmp_path / "tool-bin"
+    tool_bin.mkdir()
+    py_cmd = tmp_path / "fake_python.cmd"
+    py_cmd.write_text(
+        "@echo off\r\n"
+        'if "%~1"=="-c" goto do_probe\r\n'
+        "echo python handoff stderr warning 1>&2\r\n"
+        "echo PYTHON_HANDOFF_OK\r\n"
+        "exit /b 0\r\n"
+        ":do_probe\r\n"
+        "echo warning: python probe stderr 1>&2\r\n"
+        "echo 3.15.2\r\n"
+        "exit /b 0\r\n",
+        encoding="ascii",
+        newline="\n",
+    )
+
+    res = _run_windows_ps(
+        ps_copy,
+        ["--python", str(py_cmd)],
+        tool_bin=tool_bin,
+        home=tmp_path / "home",
+        local_appdata=tmp_path / "localappdata",
+    )
+    assert res.returncode == 0, res.stderr
+    assert "PYTHON_HANDOFF_OK" in res.stdout
 
 
 def test_bootstrap_ps1_syntax_and_behavior_when_powershell_available(tmp_path: Path) -> None:
