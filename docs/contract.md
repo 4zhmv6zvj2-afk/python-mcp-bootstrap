@@ -86,8 +86,8 @@ After explicit consent, `provision()` runs in this order:
    returns `runtime_requirements_failed` (exit `5`).
 3. Resolve `uv` (checking `root / spec.uv_bin_dir`, `PATH`, and user-local
    install directories, preferring a candidate at or above `UV_MIN_FOR_PIN`). If
-   `uv` is missing (or older than `UV_MIN_FOR_PIN` when `spec.pin` is at or
-   above default `PIN`):
+   `uv` is missing (or older than `UV_MIN_FOR_PIN` when the venv must be
+   (re)built and `spec.pin` is at or above default `PIN`):
    - When `spec.download_uv` is `True`, `MCP_BOOTSTRAP_NO_UV_DOWNLOAD` is not set
      to a truthy value (`1`/`true`/`yes`), and the host platform/architecture is
      in the pinned `UV_SHA256` manifest, download the pinned `uv` release archive
