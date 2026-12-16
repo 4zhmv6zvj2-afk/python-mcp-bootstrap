@@ -115,7 +115,7 @@ emit_flag_missing() {
 validate_project_relpath() {
     val="$2"
     [ -n "$val" ] || { emit_error_report "provision_failed" "$1 must not be empty"; exit 5; }
-    _norm=$(printf '%s' "$val" | tr '\\' '/')
+    _norm=$(printf '%s' "$val" | tr '\134' '/')
     case "$_norm" in /*|[A-Za-z]:*) emit_error_report "provision_failed" "$1 must stay inside the project: $val"; exit 5 ;; esac
     case "/$_norm/" in */../*) emit_error_report "provision_failed" "$1 must stay inside the project: $val"; exit 5 ;; esac
 }
@@ -199,6 +199,7 @@ handoff_python() {
     exec "$py_exe" "$ROOT/$ENTRYPOINT" "$@"
 }
 
+GOOD_UV=""
 if [ -n "$PYTHON_OVERRIDE" ]; then
     if probe_python_version_var "$PYTHON_OVERRIDE"; then
         if ver_ge "$PROBED_PY_VER" "$REQUIRED_NORM"; then handoff_python "$PYTHON_OVERRIDE" "$@"; fi
@@ -228,7 +229,7 @@ fi
 # 3. Consent given (or warm .venv repair): find uv >= UV_MIN_FOR_PIN or provision pinned uv.
 _NL='
 '
-GOOD_UV=""; SEEN_UV_DIRS=":"; SEEN_UVS="$_NL"
+SEEN_UV_DIRS=":"; SEEN_UVS="$_NL"
 check_uv_candidate() {
     cand="$1"; [ -z "$GOOD_UV" ] || return 0
     case "$SEEN_UVS" in *"${_NL}${cand}${_NL}"*) return 0 ;; esac
