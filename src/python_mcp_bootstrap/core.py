@@ -32,6 +32,7 @@ _LAZY_STDLIB = frozenset(
         "json",
         "platform",
         "shutil",
+        "ssl",
         "subprocess",
         "tarfile",
         "zipfile",
@@ -108,6 +109,12 @@ UV_SHA256: dict[str, tuple[str, str]] = {
     ),
 }
 _MAX_UV_ARCHIVE_BYTES = 128 * 1024 * 1024
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+)
 _NO_UV_DOWNLOAD_ENV = "MCP_BOOTSTRAP_NO_UV_DOWNLOAD"
 _STARTER_ENV_VAR = "MCP_BOOTSTRAP_STARTER"
 _SH_NEXT_COMMAND = "./bootstrap.sh --install-python"
@@ -909,6 +916,25 @@ def _read_capped_stream(stream: IO[bytes], *, label: str = "extracted binary") -
     return b"".join(chunks)
 
 
+def _fallback_ssl_context(exc: Exception) -> Any | None:
+    """Return a system-CA SSLContext for POSIX Pythons lacking default CA config."""
+
+    ssl_mod = _lazy("ssl")
+    if not isinstance(getattr(exc, "reason", None), ssl_mod.SSLCertVerificationError):
+        return None
+    if os.name == "nt":
+        return None
+    paths = ssl_mod.get_default_verify_paths()
+    if paths.cafile is not None or paths.capath is not None:
+        return None
+    if os.environ.get(paths.openssl_cafile_env) or os.environ.get(paths.openssl_capath_env):
+        return None
+    for candidate in _SYSTEM_CA_BUNDLES:
+        if Path(candidate).is_file():
+            return ssl_mod.create_default_context(cafile=candidate)
+    return None
+
+
 def _download_https(url: str, timeout: int) -> bytes:
     """Download an HTTPS URL into memory up to ``_MAX_UV_ARCHIVE_BYTES``."""
 
@@ -918,8 +944,15 @@ def _download_https(url: str, timeout: int) -> bytes:
         raise ValueError(f"refusing non-HTTPS download URL: {url!r}")
     request = urllib_mod.request.Request(url, headers={"User-Agent": "python-mcp-bootstrap"})
     # Scheme is explicitly validated above to be https:// only.
-    with urllib_mod.request.urlopen(request, timeout=timeout) as response:
-        return _read_capped_stream(response, label="downloaded archive")
+    try:
+        with urllib_mod.request.urlopen(request, timeout=timeout) as response:
+            return _read_capped_stream(response, label="downloaded archive")
+    except urllib_mod.error.URLError as exc:
+        ctx = _fallback_ssl_context(exc)
+        if ctx is None:
+            raise
+        with urllib_mod.request.urlopen(request, timeout=timeout, context=ctx) as response:
+            return _read_capped_stream(response, label="downloaded archive")
 
 
 def _extract_tar_uv_bytes(archive_bytes: bytes, binary_name: str) -> bytes:

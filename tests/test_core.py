@@ -5,10 +5,14 @@ from __future__ import annotations
 import ast
 import io
 import os
+import ssl
 import subprocess
 import sys
+import urllib.error
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -453,6 +457,169 @@ def test_download_https_rejects_non_https_and_oversized_responses(
         core._download_https("https://example.com/uv.tar.gz", 10)
 
 
+def test_download_https_retries_with_system_ca_bundle_when_default_unconfigured(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    bundle = tmp_path / "cert.pem"
+    bundle.write_text("PEM", encoding="utf-8")
+
+    class FakeResponse(io.BytesIO):
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+    monkeypatch.setattr(
+        core,
+        "_SYSTEM_CA_BUNDLES",
+        (str(tmp_path / "missing.pem"), str(bundle)),
+    )
+    monkeypatch.setattr(core.os, "name", "posix")
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setattr(
+        core.ssl,
+        "get_default_verify_paths",
+        lambda: SimpleNamespace(
+            cafile=None,
+            capath=None,
+            openssl_cafile_env="SSL_CERT_FILE",
+            openssl_capath_env="SSL_CERT_DIR",
+        ),
+    )
+    fake_ctx = object()
+    created_ca: list[str | None] = []
+
+    def fake_create_default_context(*, cafile: str | None = None) -> object:
+        created_ca.append(cafile)
+        return fake_ctx
+
+    monkeypatch.setattr(core.ssl, "create_default_context", fake_create_default_context)
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_urlopen(req: Any, *, timeout: int, context: object = None) -> FakeResponse:
+        calls.append({"url": req.full_url, "timeout": timeout, "context": context})
+        if context is None:
+            raise urllib.error.URLError(ssl.SSLCertVerificationError("missing CA"))
+        return FakeResponse(b"ok-bytes")
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
+
+    assert core._download_https("https://example.com/uv.tar.gz", 10) == b"ok-bytes"
+    assert created_ca == [str(bundle)]
+    assert len(calls) == 2
+    assert calls[0]["context"] is None
+    assert calls[1]["context"] is fake_ctx
+
+
+@pytest.mark.parametrize(
+    ("os_name", "cafile", "capath", "env_vars", "has_bundle", "reason"),
+    [
+        (
+            "posix",
+            "/existing/cert.pem",
+            None,
+            {},
+            True,
+            ssl.SSLCertVerificationError("verify failed"),
+        ),
+        (
+            "posix",
+            None,
+            None,
+            {"SSL_CERT_FILE": "/custom/cert.pem"},
+            True,
+            ssl.SSLCertVerificationError("verify failed"),
+        ),
+        (
+            "posix",
+            None,
+            None,
+            {"SSL_CERT_DIR": "/custom/certs"},
+            True,
+            ssl.SSLCertVerificationError("verify failed"),
+        ),
+        (
+            "posix",
+            None,
+            None,
+            {},
+            True,
+            OSError("connection refused"),
+        ),
+        (
+            "posix",
+            None,
+            None,
+            {},
+            False,
+            ssl.SSLCertVerificationError("verify failed"),
+        ),
+        (
+            "nt",
+            None,
+            None,
+            {},
+            True,
+            ssl.SSLCertVerificationError("verify failed"),
+        ),
+    ],
+)
+def test_download_https_refuses_ca_fallback_when_ineligible(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    os_name: str,
+    cafile: str | None,
+    capath: str | None,
+    env_vars: dict[str, str],
+    has_bundle: bool,
+    reason: BaseException,
+) -> None:
+    bundle = tmp_path / "cert.pem"
+    if has_bundle:
+        bundle.write_text("PEM", encoding="utf-8")
+
+    monkeypatch.setattr(core, "_SYSTEM_CA_BUNDLES", (str(bundle),))
+    monkeypatch.setattr(core.os, "name", os_name)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    for key, val in env_vars.items():
+        monkeypatch.setenv(key, val)
+    monkeypatch.setattr(
+        core.ssl,
+        "get_default_verify_paths",
+        lambda: SimpleNamespace(
+            cafile=cafile,
+            capath=capath,
+            openssl_cafile_env="SSL_CERT_FILE",
+            openssl_capath_env="SSL_CERT_DIR",
+        ),
+    )
+    created_ca: list[str | None] = []
+    monkeypatch.setattr(
+        core.ssl,
+        "create_default_context",
+        lambda *, cafile=None: created_ca.append(cafile) or object(),
+    )
+
+    calls = 0
+
+    def fake_urlopen(_req: Any, *, timeout: int, context: object = None) -> Any:
+        nonlocal calls
+        calls += 1
+        raise urllib.error.URLError(reason)
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
+
+    with pytest.raises(urllib.error.URLError):
+        core._download_https("https://example.com/uv.tar.gz", 10)
+    assert calls == 1
+    assert created_ca == []
+
+
 def test_isolated_verify_still_imports_site_packages(tmp_path: Path) -> None:
     """`-I -P` must not hide the target interpreter's site-packages.
 
@@ -790,13 +957,14 @@ def test_core_defers_heavy_stdlib_imports_until_needed() -> None:
         "import python_mcp_bootstrap.core as c\n"
         "spec = c.BootstrapSpec(app='demo', env_var='DEMO_PY', pin='3.15', install_args=('-e', '.'))\n"
         "assert c.version_tuple('Python 3.15.2') == (3, 15, 2)\n"
-        "deferred = ('urllib.request', 'subprocess', 'json', 'tarfile', 'zipfile', 'shutil', 'platform', 'hashlib', 'hmac')\n"
+        "deferred = ('urllib.request', 'subprocess', 'json', 'tarfile', 'zipfile', 'shutil', 'platform', 'hashlib', 'hmac', 'ssl')\n"
         "loaded = [m for m in deferred if m in sys.modules]\n"
         "assert not loaded, f'eagerly loaded: {loaded}'\n"
         "assert callable(c.urllib.request.urlopen)\n"
         "assert callable(c.shutil.which)\n"
         "assert callable(c.platform.machine)\n"
         "assert callable(c.subprocess.run)\n"
+        "assert callable(c.ssl.create_default_context)\n"
     )
     res = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, check=False

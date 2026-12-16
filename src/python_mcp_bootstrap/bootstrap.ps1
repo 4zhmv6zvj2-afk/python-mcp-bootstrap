@@ -171,6 +171,41 @@ function Test-WindowsStoreStub([string]$ExePath) {
     return $false
 }
 
+function Invoke-NativeCapture([string]$ExePath, [string[]]$CommandArgs, [bool]$IncludeStderr = $false) {
+    $prevEap = $ErrorActionPreference
+    $hasNativePref = Test-Path Variable:PSNativeCommandUseErrorActionPreference
+    if ($hasNativePref) {
+        $prevNative = $PSNativeCommandUseErrorActionPreference
+    }
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($hasNativePref) {
+            $PSNativeCommandUseErrorActionPreference = $false
+        }
+        $global:LASTEXITCODE = 0
+        if ($IncludeStderr) {
+            $raw = & $ExePath @CommandArgs 2>&1
+        } else {
+            $raw = & $ExePath @CommandArgs 2>$null
+        }
+        $exitCode = $LASTEXITCODE
+        $lines = @($raw | Where-Object { $null -ne $_ } | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                $_.ToString()
+            } else {
+                [string]$_
+            }
+        })
+        $text = $lines -join "`n"
+        return @{ ExitCode = $exitCode; Output = $text }
+    } finally {
+        $ErrorActionPreference = $prevEap
+        if ($hasNativePref) {
+            $PSNativeCommandUseErrorActionPreference = $prevNative
+        }
+    }
+}
+
 function Probe-PythonVersion([string]$ExePath) {
     if ([string]::IsNullOrWhiteSpace($ExePath) -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
         return $null
@@ -179,10 +214,9 @@ function Probe-PythonVersion([string]$ExePath) {
         return $null
     }
     try {
-        $out = & $ExePath -c "import sys; print(sys.version.split()[0])" 2>$null
-        if ($LASTEXITCODE -ne 0) { return $null }
-        $line = ($out | Out-String).Trim()
-        return Parse-FinalVersion $line
+        $res = Invoke-NativeCapture $ExePath @("-c", "import sys; print(sys.version.split()[0])") $false
+        if ($res.ExitCode -ne 0) { return $null }
+        return Parse-FinalVersion ($res.Output.Trim())
     } catch {
         return $null
     }
@@ -193,9 +227,8 @@ function Probe-UvVersion([string]$UvExe) {
         return $null
     }
     try {
-        $out = & $UvExe --version 2>$null
-        $text = ($out | Out-String)
-        if ($text -match "(\d+\.\d+\.\d+)") {
+        $res = Invoke-NativeCapture $UvExe @("--version") $false
+        if ($res.ExitCode -eq 0 -and $res.Output -match "(\d+\.\d+\.\d+)") {
             return Parse-FinalVersion $Matches[1]
         }
     } catch {
@@ -264,12 +297,25 @@ $EntrypointPath = Join-Path $ROOT $ENTRYPOINT
 
 function Invoke-PythonHandoff([string]$PyExe) {
     $prevStarter = $env:MCP_BOOTSTRAP_STARTER
+    $prevEap = $ErrorActionPreference
+    $hasNativePref = Test-Path Variable:PSNativeCommandUseErrorActionPreference
+    if ($hasNativePref) {
+        $prevNative = $PSNativeCommandUseErrorActionPreference
+    }
     Push-Location $ROOT
     try {
         $env:MCP_BOOTSTRAP_STARTER = "ps1"
+        $ErrorActionPreference = "Continue"
+        if ($hasNativePref) {
+            $PSNativeCommandUseErrorActionPreference = $false
+        }
         & $PyExe $EntrypointPath @RawArgs
         exit $LASTEXITCODE
     } finally {
+        $ErrorActionPreference = $prevEap
+        if ($hasNativePref) {
+            $PSNativeCommandUseErrorActionPreference = $prevNative
+        }
         $env:MCP_BOOTSTRAP_STARTER = $prevStarter
         Pop-Location
     }
@@ -356,7 +402,8 @@ if ($null -ne $GoodUv) {
         $env:UV_PYTHON_INSTALL_DIR = (Join-Path $ROOT $PYTHON_DIR)
         $env:UV_PYTHON_DOWNLOADS = "never"
         $env:UV_PYTHON_PREFERENCE = "only-managed"
-        $managedPy = (& $GoodUv python find --no-project --managed-python --no-python-downloads ">=$REQUIRED" 2>$null | Out-String).Trim()
+        $findRes = Invoke-NativeCapture $GoodUv @("python", "find", "--no-project", "--managed-python", "--no-python-downloads", ">=$REQUIRED") $false
+        $managedPy = if ($findRes.ExitCode -eq 0) { $findRes.Output.Trim() } else { "" }
     } catch {
         $managedPy = ""
     } finally {
@@ -378,8 +425,9 @@ $SeenPys = @{}
 $pyLauncher = Get-Command "py" -ErrorAction SilentlyContinue
 if ($null -ne $pyLauncher -and -not [string]::IsNullOrWhiteSpace($pyLauncher.Source)) {
     try {
-        $py3Out = (& $pyLauncher.Source -3 -c "import sys; print(sys.version.split()[0]); print(sys.executable)" 2>$null | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($py3Out)) {
+        $pyRes = Invoke-NativeCapture $pyLauncher.Source @("-3", "-c", "import sys; print(sys.version.split()[0]); print(sys.executable)") $false
+        $py3Out = $pyRes.Output.Trim()
+        if ($pyRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($py3Out)) {
             $py3Lines = $py3Out -split "\r?\n"
             if ($py3Lines.Count -ge 2) {
                 $py3VerRaw = $py3Lines[0].Trim()
@@ -568,10 +616,9 @@ $env:UV_PYTHON_PREFERENCE = "only-managed"
 $env:UV_NO_PROGRESS = "1"
 
 try {
-    $installOut = & $GoodUv python install $PIN 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        $msg = ($installOut | Out-String).Trim()
-        Emit-ErrorReport "provision_failed" "uv python install $PIN failed: $msg"
+    $res = Invoke-NativeCapture $GoodUv @("python", "install", $PIN) $true
+    if ($res.ExitCode -ne 0) {
+        Emit-ErrorReport "provision_failed" "uv python install $PIN failed: $($res.Output.Trim())"
         exit 5
     }
 } catch {
@@ -579,13 +626,22 @@ try {
     exit 5
 }
 
+$prevEap = $ErrorActionPreference
+$hasNativePref = Test-Path Variable:PSNativeCommandUseErrorActionPreference
+if ($hasNativePref) {
+    $prevNative = $PSNativeCommandUseErrorActionPreference
+}
 $prevStarter = $env:MCP_BOOTSTRAP_STARTER
 Push-Location $ROOT
 try {
+    $ErrorActionPreference = "Continue"
+    if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $false }
     $env:MCP_BOOTSTRAP_STARTER = "ps1"
     & $GoodUv run --no-project --python $PIN $EntrypointPath @RawArgs
     exit $LASTEXITCODE
 } finally {
+    $ErrorActionPreference = $prevEap
+    if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $prevNative }
     $env:MCP_BOOTSTRAP_STARTER = $prevStarter
     Pop-Location
 }
