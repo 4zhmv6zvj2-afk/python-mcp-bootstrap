@@ -33,82 +33,57 @@ def _runs(document: dict[str, Any], job: str) -> list[str]:
 
 
 def test_publish_workflow_cannot_modify_release_assets() -> None:
-    document = _load("publish.yml")
-    job = document["jobs"]["publish"]
-
-    assert document.get("permissions", {}).get("contents", "read") == "read"
+    doc = _load("publish.yml")
+    job = doc["jobs"]["publish"]
+    assert doc.get("permissions", {}).get("contents", "read") == "read"
     assert job.get("permissions", {}).get("contents", "read") == "read"
     assert job.get("environment") == "pypi"
-    steps = _steps(document, "publish")
+    steps = _steps(doc, "publish")
     assert all("gh release upload" not in str(step.get("run", "")) for step in steps)
-    pypa = [
-        index
-        for index, step in enumerate(steps)
-        if "gh-action-pypi-publish" in str(step.get("uses", ""))
-    ]
-    assert len(pypa) == 1
-    assert steps[pypa[0]]["with"]["packages-dir"] == "pypi-dist/"
-    assert any(
-        "python scripts/release_check.py" in str(step.get("run", "")) for step in steps[: pypa[0]]
-    )
+    pypa = [i for i, s in enumerate(steps) if "gh-action-pypi-publish" in str(s.get("uses", ""))]
+    assert len(pypa) == 1 and steps[pypa[0]]["with"]["packages-dir"] == "pypi-dist/"
+    assert any("python scripts/release_check.py" in str(s.get("run", "")) for s in steps[: pypa[0]])
 
 
 def test_publish_verifies_sigstore_bundles_before_pypi() -> None:
-    document = _load("publish.yml")
-    steps = _steps(document, "publish")
-    names = [str(step.get("name", "")) for step in steps]
+    doc = _load("publish.yml")
+    steps = _steps(doc, "publish")
+    names = [str(s.get("name", "")) for s in steps]
+    dl = next(s for s in steps if s.get("name") == "Download published distributions")
+    assert "*.sigstore.json" in str(dl["run"])
+    assert any("sigstore/cosign-installer" in str(s.get("uses", "")) for s in steps)
 
-    download = next(
-        step for step in steps if step.get("name") == "Download published distributions"
+    run = str(next(s for s in steps if s.get("name") == "Verify Sigstore bundles")["run"])
+    assert all(
+        tok in run
+        for tok in ("cosign verify-blob", "prepare-release.yml", "certificate-oidc-issuer")
     )
-    assert "*.sigstore.json" in str(download["run"])
-    assert any("sigstore/cosign-installer" in str(step.get("uses", "")) for step in steps)
-
-    verify = next(step for step in steps if step.get("name") == "Verify Sigstore bundles")
-    run = str(verify["run"])
-    assert "cosign verify-blob" in run
-    assert "prepare-release.yml" in run
-    assert "certificate-oidc-issuer" in run
-    issuer_line = "issuer='https://token.actions.githubusercontent.com'"
-    assert any(line.strip() == issuer_line for line in run.splitlines())
-
-    assert names.index("Verify Sigstore bundles") < names.index("Stage PyPI distributions only")
-    assert names.index("Verify Sigstore bundles") < names.index(
-        "Publish with OIDC trusted publishing"
+    assert any(
+        line.strip() == "issuer='https://token.actions.githubusercontent.com'"
+        for line in run.splitlines()
     )
-    staged = next(step for step in steps if step.get("name") == "Stage PyPI distributions only")
+
+    vi = names.index("Verify Sigstore bundles")
+    assert vi < names.index("Stage PyPI distributions only")
+    assert vi < names.index("Publish with OIDC trusted publishing")
+    staged = next(s for s in steps if s.get("name") == "Stage PyPI distributions only")
     assert ".sigstore.json" not in str(staged["run"])
 
 
-def test_prepare_release_attaches_assets_only_to_a_draft() -> None:
-    document = _load("prepare-release.yml")
-    job = document["jobs"]["prepare"]
-
+def test_prepare_release_and_draft_immutability_guards() -> None:
+    prep = _load("prepare-release.yml")
+    job, runs = prep["jobs"]["prepare"], _runs(prep, "prepare")
     assert "gh-action-pypi-publish" not in " ".join(
-        str(step.get("uses", "")) for step in _steps(document, "prepare")
+        str(s.get("uses", "")) for s in _steps(prep, "prepare")
     )
-    assert "environment" not in job
-    assert job["permissions"]["contents"] == "write"
-    runs = _runs(document, "prepare")
-    assert any("gh release create" in run and "--draft" in run for run in runs)
-    assert any("gh release upload" in run for run in runs)
+    assert "environment" not in job and job["permissions"]["contents"] == "write"
+    assert any("gh release create" in r and "--draft" in r for r in runs)
+    assert any("gh release upload" in r for r in runs)
+    create = next(r for r in runs if "gh release create" in r)
+    assert "releases?per_page=100" in create and "select(.tag_name" in create
+    assert all("gh release view" not in r for r in runs)
 
-
-def test_publish_requires_a_published_immutable_release() -> None:
-    document = _load("publish.yml")
     guard = next(
-        run for run in _runs(document, "publish") if ".draft" in run and ".immutable" in run
+        r for r in _runs(_load("publish.yml"), "publish") if ".draft" in r and ".immutable" in r
     )
-
-    assert "still a draft" in guard
-    assert "not immutable" in guard
-
-
-def test_prepare_release_detects_existing_drafts() -> None:
-    document = _load("prepare-release.yml")
-    runs = _runs(document, "prepare")
-    create = next(run for run in runs if "gh release create" in run)
-
-    assert "releases?per_page=100" in create
-    assert "select(.tag_name" in create
-    assert all("gh release view" not in run for run in runs)
+    assert "still a draft" in guard and "not immutable" in guard

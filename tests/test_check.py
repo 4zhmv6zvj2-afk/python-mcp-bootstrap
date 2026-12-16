@@ -8,21 +8,15 @@ import pytest
 from scripts import check
 
 
-def test_build_steps_fast_runs_format_lint_and_mypy(tmp_path: Path) -> None:
-    steps = check.build_steps(tmp_path, python="/py", fast=True)
+def test_build_steps_fast_and_full(tmp_path: Path) -> None:
+    steps_fast = check.build_steps(tmp_path, python="/py", fast=True)
+    assert [lbl for lbl, _ in steps_fast] == ["ruff format", "ruff check", "mypy"]
+    assert steps_fast[0][1] == ["/py", "-m", "ruff", "format", "--check"]
+    assert steps_fast[1][1] == ["/py", "-m", "ruff", "check"]
+    assert steps_fast[2][1] == ["/py", "-m", "mypy"]
 
-    assert [label for label, _ in steps] == ["ruff format", "ruff check", "mypy"]
-    assert steps[0][1] == ["/py", "-m", "ruff", "format", "--check"]
-    assert steps[1][1] == ["/py", "-m", "ruff", "check"]
-    assert steps[2][1] == ["/py", "-m", "mypy"]
-
-
-def test_build_steps_full_includes_pytest_release_check_and_vendor_smoke(tmp_path: Path) -> None:
-    vendor_dir = tmp_path / "vendor-tmp"
-    steps = check.build_steps(tmp_path, python="/py", vendor_target=vendor_dir)
-
-    labels = [label for label, _ in steps]
-    assert labels == [
+    steps = check.build_steps(tmp_path, python="/py", vendor_target=tmp_path / "vendor-tmp")
+    exp_labels = [
         "ruff format",
         "ruff check",
         "mypy",
@@ -31,12 +25,11 @@ def test_build_steps_full_includes_pytest_release_check_and_vendor_smoke(tmp_pat
         "vendor smoke",
         "vendor check",
     ]
-    release_cmd = dict(steps)["release_check"]
-    assert "--allow-dirty" in release_cmd
+    assert [lbl for lbl, _ in steps] == exp_labels
+    assert "--allow-dirty" in dict(steps)["release_check"]
 
-    strict_steps = dict(check.build_steps(tmp_path, python="/py", clean=True))
-    assert "--allow-dirty" not in strict_steps["release_check"]
-    assert "vendor smoke" not in strict_steps
+    strict = dict(check.build_steps(tmp_path, python="/py", clean=True))
+    assert "--allow-dirty" not in strict["release_check"] and "vendor smoke" not in strict
 
 
 def test_run_checks_stops_on_first_failure(

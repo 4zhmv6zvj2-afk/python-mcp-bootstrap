@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import os
 import subprocess
 import sys
+import tarfile
+import venv
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -22,221 +26,117 @@ requires_distribution = pytest.mark.skipif(
     reason="package is not installed (for example in the extracted sdist)",
 )
 
-PUBLIC_NAMES = {
-    "CARD",
-    "PIN",
-    "PIN_FILE",
-    "PYTHON_DIR",
-    "REPAIR_CARD",
-    "REQUIRED",
-    "UV_BIN_DIR",
-    "UV_INSTALL",
-    "UV_MIN_FOR_PIN",
-    "VENV_DIR",
-    "BootstrapSpec",
-    "Exec",
-    "Main",
-    "Probe",
-    "Runner",
-    "__version__",
-    "bootstrap",
-    "find_uv",
-    "floor_text",
-    "format_version",
-    "interpreter_version",
-    "provision",
-    "required_text",
-    "run_command",
-    "venv_python",
-    "version_tuple",
-}
-
-
-def test_package_version_is_semver() -> None:
-    parts = python_mcp_bootstrap.__version__.split(".")
-    assert len(parts) == 3
-    assert all(part.isdigit() for part in parts)
-
-
-def test_py_typed_is_packaged() -> None:
-    package = Path(python_mcp_bootstrap.__file__).parent
-    assert (package / "py.typed").is_file()
-
-
-@requires_distribution
-def test_distribution_metadata_matches_the_package() -> None:
-    assert DISTRIBUTION is not None
-    metadata = DISTRIBUTION.metadata
-    assert metadata["Name"] == "python-mcp-bootstrap"
-    assert DISTRIBUTION.version == python_mcp_bootstrap.__version__, (
-        f"Stale editable metadata ({DISTRIBUTION.version} != {python_mcp_bootstrap.__version__}); "
-        "refresh with: python -m pip install --no-build-isolation --no-deps -e ."
+PUBLIC_NAMES = set(
+    str.split(
+        "CARD PIN PIN_FILE PYTHON_DIR REPAIR_CARD REQUIRED UV_BIN_DIR UV_INSTALL UV_MIN_FOR_PIN VENV_DIR "
+        "BootstrapSpec Exec Main Probe Runner __version__ bootstrap find_uv floor_text format_version "
+        "interpreter_version provision required_text run_command venv_python version_tuple"
     )
-    assert metadata["Requires-Python"] == ">=3.12"
-    assert metadata["License-Expression"] == "MIT"
-    labels = {entry.split(", ", 1)[0] for entry in metadata.get_all("Project-URL") or []}
-    assert {"Repository", "Documentation", "Changelog", "Issues"} <= labels
+)
 
 
-@requires_distribution
-def test_console_script_is_declared() -> None:
-    scripts = {
-        entry.name: entry.value
-        for entry in importlib.metadata.entry_points(group="console_scripts")
-    }
-    assert scripts.get("python-mcp-bootstrap") == "python_mcp_bootstrap.cli:main"
-
-
-def test_public_all_covers_the_documented_names() -> None:
+def test_package_basics_and_all() -> None:
+    parts = python_mcp_bootstrap.__version__.split(".")
+    assert len(parts) == 3 and all(part.isdigit() for part in parts)
+    assert (Path(python_mcp_bootstrap.__file__).parent / "py.typed").is_file()
     assert set(python_mcp_bootstrap.__all__) == PUBLIC_NAMES
-    for name in python_mcp_bootstrap.__all__:
-        assert getattr(python_mcp_bootstrap, name) is not None
+    assert all(getattr(python_mcp_bootstrap, n) is not None for n in python_mcp_bootstrap.__all__)
 
-
-def test_module_version_smoke() -> None:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
-    result = subprocess.run(
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    res = subprocess.run(
         [sys.executable, "-m", "python_mcp_bootstrap", "--version"],
         capture_output=True,
         text=True,
         check=False,
         env=env,
     )
-    assert result.returncode == 0, result.stderr
-    assert python_mcp_bootstrap.__version__ in result.stdout
+    assert res.returncode == 0 and python_mcp_bootstrap.__version__ in res.stdout
+
+
+@requires_distribution
+def test_distribution_metadata_and_console_script() -> None:
+    assert DISTRIBUTION is not None
+    md = DISTRIBUTION.metadata
+    assert md["Name"] == "python-mcp-bootstrap"
+    assert DISTRIBUTION.version == python_mcp_bootstrap.__version__, (
+        f"Stale metadata: {DISTRIBUTION.version}"
+    )
+    assert md["Requires-Python"] == ">=3.12" and md["License-Expression"] == "MIT"
+    labels = {e.split(", ", 1)[0] for e in md.get_all("Project-URL") or []}
+    assert {"Repository", "Documentation", "Changelog", "Issues"} <= labels
+    scripts = {e.name: e.value for e in importlib.metadata.entry_points(group="console_scripts")}
+    assert scripts.get("python-mcp-bootstrap") == "python_mcp_bootstrap.cli:main"
 
 
 def test_wheel_build_install_and_vendor_smoke(tmp_path: Path) -> None:
-    import json
-    import tarfile
-    import venv
-    import zipfile
-
     pytest.importorskip("build")
     pytest.importorskip("hatchling")
-
     root = Path(__file__).resolve().parents[1]
-    meta_path = root / "src" / "python_mcp_bootstrap" / "_build_meta.json"
-    had_meta_before = meta_path.exists()
-    expected_commit = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
+    meta_p = root / "src" / "python_mcp_bootstrap" / "_build_meta.json"
+    had_meta = meta_p.exists()
+    exp_commit = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=False
     )
-    dist_dir = tmp_path / "dist"
-    build_proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "build",
-            "--no-isolation",
-            "--outdir",
-            str(dist_dir),
-            str(root),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert build_proc.returncode == 0, build_proc.stderr + build_proc.stdout
-    assert meta_path.exists() is had_meta_before
 
-    sdists = list(dist_dir.glob("*.tar.gz"))
-    assert len(sdists) == 1
+    dist = tmp_path / "dist"
+    bp = subprocess.run(
+        [sys.executable, "-m", "build", "--no-isolation", "--outdir", str(dist), str(root)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bp.returncode == 0, bp.stderr + bp.stdout
+    assert meta_p.exists() is had_meta
+
+    sdists, wheels = list(dist.glob("*.tar.gz")), list(dist.glob("*.whl"))
+    assert len(sdists) == 1 and len(wheels) == 1
     with tarfile.open(sdists[0], "r:gz") as tf:
-        sdist_names = set(tf.getnames())
-        assert any(name.endswith("/hatch_build.py") for name in sdist_names)
-        assert any(
-            name.endswith("/src/python_mcp_bootstrap/_build_meta.json") for name in sdist_names
-        )
-
-    wheels = list(dist_dir.glob("*.whl"))
-    assert len(wheels) == 1
-    wheel = wheels[0]
-    with zipfile.ZipFile(wheel) as zf:
-        names = set(zf.namelist())
-        assert "python_mcp_bootstrap/vendor.py" in names
-        assert "python_mcp_bootstrap/_build_meta.json" in names
+        snames = set(tf.getnames())
+        assert any(n.endswith("/hatch_build.py") for n in snames)
+        assert any(n.endswith("/src/python_mcp_bootstrap/_build_meta.json") for n in snames)
+    with zipfile.ZipFile(wheels[0]) as zf:
+        wnames = set(zf.namelist())
+        assert {"python_mcp_bootstrap/vendor.py", "python_mcp_bootstrap/_build_meta.json"} <= wnames
         meta = json.loads(zf.read("python_mcp_bootstrap/_build_meta.json").decode("utf-8"))
-        if expected_commit.returncode == 0:
-            assert meta["commit"] == expected_commit.stdout.strip()
+        if exp_commit.returncode == 0:
+            assert meta["commit"] == exp_commit.stdout.strip()
 
-    venv_dir = tmp_path / "venv"
-    venv.create(venv_dir, with_pip=True)
-    venv_python = (
-        venv_dir
+    vdir = tmp_path / "venv"
+    venv.create(vdir, with_pip=True)
+    vpy = str(
+        vdir
         / ("Scripts" if os.name == "nt" else "bin")
         / ("python.exe" if os.name == "nt" else "python")
     )
 
-    # Before installing the wheel, verify scripts/vendor.py works from a raw checkout.
-    raw_target = tmp_path / "raw-consumer"
-    raw_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    shim_proc = subprocess.run(
-        [
-            str(venv_python),
-            str(root / "scripts" / "vendor.py"),
-            "--target",
-            str(raw_target),
-            "--dest",
-            "_vendor/python_mcp_bootstrap.py",
-        ],
-        cwd=root,
-        env=raw_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert shim_proc.returncode == 0, shim_proc.stderr + shim_proc.stdout
-    assert (raw_target / "_vendor" / "python_mcp_bootstrap.py").is_file()
+    def run_v(args: list[str], cwd: Path, **kw: object) -> subprocess.CompletedProcess[str]:
+        p = subprocess.run([vpy, *args], cwd=cwd, capture_output=True, text=True, check=False, **kw)  # type: ignore[call-overload]
+        assert p.returncode == 0, p.stderr + p.stdout
+        return p
 
-    install_proc = subprocess.run(
-        [str(venv_python), "-m", "pip", "install", "--no-index", "--no-deps", str(wheel)],
-        capture_output=True,
-        text=True,
-        check=False,
+    raw_t = tmp_path / "raw-consumer"
+    dest_rel = "_vendor/python_mcp_bootstrap.py"
+    run_v(
+        [str(root / "scripts" / "vendor.py"), "--target", str(raw_t), "--dest", dest_rel],
+        root,
+        env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
     )
-    assert install_proc.returncode == 0, install_proc.stderr + install_proc.stdout
+    assert (raw_t / dest_rel).is_file()
 
-    consumer = tmp_path / "consumer"
-    consumer.mkdir()
-    vendor_proc = subprocess.run(
-        [
-            str(venv_python),
-            "-m",
-            "python_mcp_bootstrap.vendor",
-            "--target",
-            str(consumer),
-            "--dest",
-            "_vendor/python_mcp_bootstrap.py",
-            "--with-starters",
-        ],
-        cwd=consumer,
-        capture_output=True,
-        text=True,
-        check=False,
+    run_v(["-m", "pip", "install", "--no-index", "--no-deps", str(wheels[0])], tmp_path)
+    (cons := tmp_path / "consumer").mkdir()
+    base = [
+        "-m",
+        "python_mcp_bootstrap.vendor",
+        "--target",
+        str(cons),
+        "--dest",
+        dest_rel,
+        "--with-starters",
+    ]
+    run_v(base, cons)
+    assert (
+        json.loads((cons / "_vendor" / "VENDOR.json").read_text(encoding="utf-8"))["commit"]
+        == meta["commit"]
     )
-    assert vendor_proc.returncode == 0, vendor_proc.stderr + vendor_proc.stdout
-    manifest = json.loads((consumer / "_vendor" / "VENDOR.json").read_text(encoding="utf-8"))
-    assert manifest["commit"] == meta["commit"]
-
-    check_proc = subprocess.run(
-        [
-            str(venv_python),
-            "-m",
-            "python_mcp_bootstrap.vendor",
-            "--target",
-            str(consumer),
-            "--dest",
-            "_vendor/python_mcp_bootstrap.py",
-            "--with-starters",
-            "--check",
-        ],
-        cwd=consumer,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert check_proc.returncode == 0, check_proc.stderr + check_proc.stdout
+    run_v([*base, "--check"], cons)

@@ -18,8 +18,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 CORE = ROOT / "src" / "python_mcp_bootstrap" / "core.py"
 
 requires_workflows = pytest.mark.skipif(
-    not WORKFLOWS.is_dir(),
-    reason="workflow files are not shipped in the sdist",
+    not WORKFLOWS.is_dir(), reason="workflow files are not shipped in the sdist"
 )
 
 
@@ -30,207 +29,136 @@ def _policy() -> VersionPolicy:
 
 
 def _load(name: str) -> dict[str, Any]:
-    yaml = YAML(typ="base")  # every scalar is a string, so ``on:`` stays "on"
-    data = yaml.load((WORKFLOWS / name).read_text(encoding="utf-8"))
+    data = YAML(typ="base").load((WORKFLOWS / name).read_text(encoding="utf-8"))
     assert isinstance(data, dict)
     return data
 
 
-def _steps(document: dict[str, Any], job: str) -> list[dict[str, Any]]:
-    return document["jobs"][job]["steps"]
-
-
 def _setup_python(document: dict[str, Any], job: str) -> dict[str, Any]:
     return next(
-        step
-        for step in _steps(document, job)
-        if "actions/setup-python" in str(step.get("uses", ""))
+        s
+        for s in document["jobs"][job]["steps"]
+        if "actions/setup-python" in str(s.get("uses", ""))
     )
 
 
-def test_metadata_floor_is_a_minor_line() -> None:
-    """AC-boot-ver-1"""
-
+def test_metadata_floor_and_committed_python_version() -> None:
+    """AC-boot-ver-1."""
     policy = _policy()
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert policy.required[2] == 0
-    assert project["requires-python"] == policy.requires_python
-    assert re.fullmatch(rf">={policy.required[0]}\.\d+", project["requires-python"])
+    proj = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     committed = (ROOT / ".python-version").read_text(encoding="utf-8").strip()
-    assert committed == policy.pin_line
-    assert policy.pin == committed or policy.pin.startswith(committed + ".")
-
-
-def test_committed_python_version_names_the_line() -> None:
-    policy = _policy()
-    committed = (ROOT / ".python-version").read_text(encoding="utf-8").strip()
-    assert committed == policy.pin_line == policy.pin == "3.15"
-    assert re.fullmatch(r"3\.\d+", policy.pin)
+    assert policy.required[2] == 0 and proj["requires-python"] == policy.requires_python
+    assert re.fullmatch(rf">={policy.required[0]}\.\d+", proj["requires-python"])
+    assert committed == policy.pin_line == policy.pin == "3.15" and re.fullmatch(
+        r"3\.\d+", policy.pin
+    )
 
 
 @requires_workflows
-def test_ci_matrix_uses_minor_lines() -> None:
-    """AC-boot-ver-2"""
-
-    policy = _policy()
+def test_ci_matrix_and_jobs_follow_version_policy() -> None:
+    """AC-boot-ver-2, AC-boot-ver-3, AC-boot-ver-4."""
+    policy, ci = _policy(), _load("ci.yml")
     expected = policy.ci_lines
-    assert expected[0] == policy.floor_line
-    assert expected[-1] == policy.pin_line
+    assert expected[0] == policy.floor_line and expected[-1] == policy.pin_line
     assert expected == [
-        f"{policy.required[0]}.{minor}"
-        for minor in range(policy.required[1], int(policy.pin_line.split(".")[1]) + 1)
+        f"{policy.required[0]}.{m}"
+        for m in range(policy.required[1], int(policy.pin_line.split(".")[1]) + 1)
     ]
-    ci = _load("ci.yml")
-    matrix = ci["jobs"]["test"]["strategy"]["matrix"]["python-version"]
-    assert list(matrix) == expected
-    assert all(re.fullmatch(rf"{policy.required[0]}\.\d+", version) for version in matrix)
+    matrix = list(ci["jobs"]["test"]["strategy"]["matrix"]["python-version"])
+    assert matrix == expected and all(
+        re.fullmatch(rf"{policy.required[0]}\.\d+", v) for v in matrix
+    )
 
     moved_minor = int(policy.pin_line.split(".")[1]) + 1
-    moved_policy = VersionPolicy(
-        pin=f"{policy.required[0]}.{moved_minor}.0", required=policy.required
+    moved = VersionPolicy(pin=f"{policy.required[0]}.{moved_minor}.0", required=policy.required)
+    assert (
+        moved.ci_lines[:-1] == expected
+        and moved.ci_lines[-1] == f"{policy.required[0]}.{moved_minor}"
     )
-    assert moved_policy.ci_lines[:-1] == expected
-    assert moved_policy.ci_lines[-1] == f"{policy.required[0]}.{moved_minor}"
 
-
-@requires_workflows
-def test_test_jobs_track_the_latest_patch_and_record_it() -> None:
-    ci = _load("ci.yml")
     for job in ("test", "py312-smoke", "example"):
         setup = _setup_python(ci, job)
         assert str(setup["with"].get("check-latest")) == "true"
-        assert any("python -VV" in str(step.get("run", "")) for step in _steps(ci, job))
+        assert any("python -VV" in str(s.get("run", "")) for s in ci["jobs"][job]["steps"])
+        if job != "test":
+            assert setup["with"]["python-version"] == policy.floor_line
 
-
-@requires_workflows
-def test_smoke_and_example_jobs_follow_the_floor() -> None:
-    """AC-boot-ver-3"""
-
-    policy = _policy()
-    ci = _load("ci.yml")
-    for job in ("py312-smoke", "example"):
-        setup = _setup_python(ci, job)
-        assert setup["with"]["python-version"] == policy.floor_line
-
-
-@requires_workflows
-def test_macos_uses_a_line_and_records_the_patch() -> None:
-    policy = _policy()
     macos = _load("macos.yml")
-    setup = _setup_python(macos, "test")
-    assert setup["with"]["python-version"] == policy.pin_line
-    assert str(setup["with"].get("check-latest")) == "true"
-    assert any("python -VV" in str(step.get("run", "")) for step in _steps(macos, "test"))
+    msetup = _setup_python(macos, "test")
+    assert (
+        msetup["with"]["python-version"] == policy.pin_line
+        and str(msetup["with"].get("check-latest")) == "true"
+    )
+    assert any("python -VV" in str(s.get("run", "")) for s in macos["jobs"]["test"]["steps"])
 
-
-@requires_workflows
-def test_build_and_release_jobs_keep_exact_pins() -> None:
-    policy = _policy()
-    line = policy.pin_line
-    ci = _load("ci.yml")
     exact_pins: set[str] = set()
-    for job in ("package", "sdist-suite"):
-        setup = _setup_python(ci, job)
-        version = str(setup["with"]["python-version"])
-        assert re.fullmatch(rf"{re.escape(line)}\.\d+", version)
-        assert "check-latest" not in setup["with"]
-        exact_pins.add(version)
-
-    for workflow in ("prepare-release.yml", "publish.yml", "release-gate.yml"):
-        document = _load(workflow)
-        job = next(iter(document["jobs"]))
-        setup = _setup_python(document, job)
-        version = str(setup["with"]["python-version"])
-        assert re.fullmatch(rf"{re.escape(line)}\.\d+", version)
-        assert "check-latest" not in setup["with"]
-        exact_pins.add(version)
-
+    rel_jobs = [
+        (d := _load(w), next(iter(d["jobs"])))
+        for w in ("prepare-release.yml", "publish.yml", "release-gate.yml")
+    ]
+    for doc, job in ((ci, "package"), (ci, "sdist-suite"), *rel_jobs):
+        setup = _setup_python(doc, job)
+        ver = str(setup["with"]["python-version"])
+        assert (
+            re.fullmatch(rf"{re.escape(policy.pin_line)}\.\d+", ver)
+            and "check-latest" not in setup["with"]
+        )
+        exact_pins.add(ver)
     assert len(exact_pins) == 1
 
-
-@requires_workflows
-def test_workflow_files_keep_their_python_strings() -> None:
-    """AC-boot-ver-4"""
-
-    policy = _policy()
     checker = Path(release_check.__file__).read_text(encoding="utf-8")
     assert ".github" not in checker
     for path in sorted(WORKFLOWS.glob("*.yml")):
-        text = path.read_text(encoding="utf-8")
-        assert "core.py" not in text
-        if "python-version:" in text:
-            assert f'"{policy.floor_line}"' in text or re.search(
-                rf'"{re.escape(policy.pin_line)}(?:\.\d+)?"', text
+        txt = path.read_text(encoding="utf-8")
+        assert "core.py" not in txt
+        if "python-version:" in txt:
+            assert f'"{policy.floor_line}"' in txt or re.search(
+                rf'"{re.escape(policy.pin_line)}(?:\.\d+)?"', txt
             )
 
 
-def test_checker_runs_without_workflow_files(tmp_path: Path) -> None:
-    """AC-boot-ver-5"""
-
+def test_checker_without_workflows_prose_untouched_and_core_boundary(tmp_path: Path) -> None:
+    """AC-boot-ver-5, AC-boot-ver-7, AC-boot-ver-8, AC-boot-ver-9."""
     from tests.test_release_check import _release_tree
 
     _release_tree(tmp_path)
-    assert not (tmp_path / ".github").exists()
-    assert release_check.check(tmp_path, allow_dirty=True) == []
-    compared = (
-        test_ci_matrix_uses_minor_lines,
-        test_smoke_and_example_jobs_follow_the_floor,
-        test_workflow_files_keep_their_python_strings,
-        test_macos_uses_a_line_and_records_the_patch,
-        test_build_and_release_jobs_keep_exact_pins,
+    assert (
+        not (tmp_path / ".github").exists()
+        and release_check.check(tmp_path, allow_dirty=True) == []
     )
-    for test in compared:
-        marks = getattr(test, "pytestmark", [])
-        if not isinstance(marks, list):
-            marks = [marks]
-        skip = [mark for mark in marks if getattr(mark, "name", "") == "skipif"]
-        assert skip
-        assert "sdist" in skip[0].kwargs["reason"]
-
-
-def test_version_reading_lives_in_the_release_checker() -> None:
-    """AC-boot-ver-7"""
+    marks = getattr(test_ci_matrix_and_jobs_follow_version_policy, "pytestmark", [])
+    skip = [
+        m
+        for m in (marks if isinstance(marks, list) else [marks])
+        if getattr(m, "name", "") == "skipif"
+    ]
+    assert skip and "sdist" in skip[0].kwargs["reason"]
 
     assert VersionPolicy.__module__ == "scripts.release_check"
-    names = {path.name for path in (ROOT / "scripts").glob("*.py")}
-    assert "release_check.py" in names
-    assert "version_policy.py" not in names
+    names = {p.name for p in (ROOT / "scripts").glob("*.py")}
+    assert "release_check.py" in names and "version_policy.py" not in names
 
-
-def test_handwritten_policy_prose_is_left_in_place() -> None:
-    """AC-boot-ver-8"""
-
-    paths = [
-        ROOT / "docs" / "version-policy.md",
-        ROOT / "README.md",
-        ROOT / "CONTRIBUTING.md",
-    ]
-    before = {path: path.read_bytes() for path in paths}
-    assert release_check.check(ROOT, allow_dirty=True) == []
-    assert {path: path.read_bytes() for path in paths} == before
+    paths = [ROOT / "docs" / "version-policy.md", ROOT / "README.md", ROOT / "CONTRIBUTING.md"]
+    before = {p: p.read_bytes() for p in paths}
+    assert (
+        release_check.check(ROOT, allow_dirty=True) == []
+        and {p: p.read_bytes() for p in paths} == before
+    )
     checker = Path(release_check.__file__).read_text(encoding="utf-8")
-    for name in ("version-policy.md", "README.md", "CONTRIBUTING.md"):
-        assert name not in checker
+    assert all(n not in checker for n in ("version-policy.md", "README.md", "CONTRIBUTING.md"))
 
-
-def test_import_helper_stays_in_the_one_core_file() -> None:
-    """AC-boot-ver-9"""
-
-    package = ROOT / "src" / "python_mcp_bootstrap"
-    core_path = package / "core.py"
-    assert core_path.is_file()
-    assert list(package.rglob("core.py")) == [core_path]
-    source = core_path.read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-    assert {"bootstrap", "provision"} <= set(functions)
-
-    def calls(name: str) -> set[str]:
-        found: set[str] = set()
-        for node in ast.walk(functions[name]):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                found.add(node.func.id)
-        return found
-
-    assert "bootstrap" not in calls("provision")
-    assert "bootstrap" not in calls("_provision_outcome")
+    pkg = ROOT / "src" / "python_mcp_bootstrap"
+    assert list(pkg.rglob("core.py")) == [CORE]
+    fns = {
+        n.name: n
+        for n in ast.parse(CORE.read_text(encoding="utf-8")).body
+        if isinstance(n, ast.FunctionDef)
+    }
+    assert {"bootstrap", "provision"} <= set(fns)
+    for fn_name in ("provision", "_provision_outcome"):
+        called = {
+            n.func.id
+            for n in ast.walk(fns[fn_name])
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+        }
+        assert "bootstrap" not in called

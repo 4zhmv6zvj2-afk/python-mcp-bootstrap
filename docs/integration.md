@@ -7,7 +7,9 @@ with a `VENDOR.json` manifest so drift is visible in review.
 
 A runnable example lives in [`examples/first_run.py`](../examples/first_run.py).
 It imports a vendored `_vendor/python_mcp_bootstrap.py`; CI generates that copy
-with `scripts/vendor.py`, runs `--check`, and then runs the first-run wrapper
+plus the root starter scripts with `scripts/vendor.py --starters-dir .`, runs
+`--check`, and then exercises the two-stage flow (cold `./bootstrap.sh` consent
+exit `3`, `./bootstrap.sh --install-python`, and `./bootstrap.sh --hello`)
 against real `uv` on Python 3.12.
 
 ## Vendor layout

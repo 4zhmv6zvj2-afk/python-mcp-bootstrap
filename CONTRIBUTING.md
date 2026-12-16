@@ -58,7 +58,7 @@ evidence for a release.
 
 ## Tests for new functionality
 
-New functionality lands with tests. The suite runs in CI with a 90% line
+New functionality lands with tests. The suite runs in CI with a 90% branch
 coverage floor (`--cov-fail-under=90`), so behaviour added without tests fails
 the build; a change that fixes a bug should include a regression test.
 

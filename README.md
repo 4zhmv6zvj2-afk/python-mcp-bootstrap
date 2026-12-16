@@ -212,7 +212,8 @@ python scripts/vendor.py \
 ```
 
 Use `--check` to verify a pinned copy. The example app vendors `core.py` into
-`examples/_vendor/` and CI runs the same `vendor.py --check` sequence.
+`examples/_vendor/` alongside the starter scripts in `examples/`, and CI runs
+the same `vendor.py --check` sequence before exercising the two-stage flow.
 
 The vendoring tool (`scripts/vendor.py`) ships in the source tree, not in the
 wheel: vendoring requires a source checkout. A PyPI install provides the
@@ -246,9 +247,11 @@ CI runs the suite on the 3.12, 3.13, 3.14 and 3.15 lines on Ubuntu and
 Windows (each runner resolves the latest patch; the job prints `python -VV`),
 plus a wheel/release gate, an extracted-sdist suite, and the vendored example
 first run.
-`main` is protected: the release gate, the 3.12 job, the vendored example
-run, and the CodeQL analysis jobs are required before a merge, and
-force-pushes and deletions are blocked.
+`main` is protected: the wheel/release gate, the Python 3.12 import job, the
+Windows Python 3.12 test cell (`test (windows-latest, 3.12)`), the vendored
+example run, and the CodeQL analysis jobs (`Analyze (python)`,
+`Analyze (actions)`) are required before a merge, and force-pushes and deletions
+are blocked.
 The macOS 15 job (`.github/workflows/macos.yml`) runs the same suite on pushes
 to `main`, on tags, and weekly, but not on pull requests: GitHub's macOS arm64
 pool is capacity-constrained and must not gate merges. An extracted-sdist suite
