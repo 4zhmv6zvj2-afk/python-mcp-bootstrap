@@ -2,9 +2,9 @@
 
 Judgement-call standards enforced during code review. Mechanical checks (formatting, linting, strict typing, stdlib-only core, no `shell=True`, coverage floor, release invariants) run via `python scripts/check.py`.
 
-## Single-file vendorable core
+## Two-stage vendorable architecture
 
-Keep runtime bootstrap logic self-contained in `src/python_mcp_bootstrap/core.py` so downstream consumers vendor a single file cleanly. Keep MCP server behavior and consumer-specific install steps in consumer repositories.
+Stage 1 Python-free starters (`src/python_mcp_bootstrap/bootstrap.sh`, `src/python_mcp_bootstrap/bootstrap.ps1`) handle zero-Python provisioning and pinned `uv` acquisition, while Stage 2 runtime logic stays self-contained in `src/python_mcp_bootstrap/core.py` (Python 3.12+ stdlib-only); consumers vendor all three files via `scripts/vendor.py --with-starters` (or `core.py` alone when Python 3.12+ is guaranteed). Keep MCP server behavior and consumer-specific install steps in consumer repositories.
 
 ## Seam-level testing
 

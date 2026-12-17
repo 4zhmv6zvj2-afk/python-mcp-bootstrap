@@ -307,10 +307,50 @@ def _release_asset_check(
     ), []
 
 
+def _read_uv_manifest(
+    manifest_p: Path,
+) -> tuple[str, str, dict[str, tuple[str, str]], list[str]]:
+    if not manifest_p.is_file():
+        return "", "", {}, [f"missing uv manifest: {manifest_p}"]
+    try:
+        data = json.loads(manifest_p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return "", "", {}, [f"unreadable or invalid uv manifest {manifest_p}: {exc}"]
+    if not isinstance(data, dict):
+        return "", "", {}, [f"uv manifest {manifest_p} must be a JSON object"]
+    errors: list[str] = []
+    ver, base = data.get("version"), data.get("download_base")
+    if not isinstance(ver, str) or not ver.strip():
+        errors.append(f"uv manifest {manifest_p} has invalid or missing 'version'")
+    if not isinstance(base, str) or not base.startswith("https://"):
+        errors.append(f"uv manifest {manifest_p} has invalid or missing 'download_base'")
+    plats_raw = data.get("platforms")
+    if not isinstance(plats_raw, dict):
+        return "", "", {}, [*errors, f"uv manifest {manifest_p} must define a 'platforms' object"]
+    for plat in (*_SH_PLATS, *_PS1_PLATS):
+        if plat not in plats_raw:
+            errors.append(f"uv manifest {manifest_p} is missing platform {plat}")
+    plats: dict[str, tuple[str, str]] = {}
+    for plat, entry in plats_raw.items():
+        if not isinstance(entry, dict):
+            errors.append(f"uv manifest {manifest_p} platform {plat} must be an object")
+            continue
+        arc, sha = entry.get("archive"), entry.get("sha256")
+        if not isinstance(arc, str) or not arc.strip():
+            errors.append(f"uv manifest {manifest_p} platform {plat} has invalid archive")
+        elif not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
+            errors.append(f"uv manifest {manifest_p} platform {plat} has invalid SHA-256")
+        else:
+            plats[plat] = (arc, sha)
+    if errors:
+        return "", "", {}, errors
+    return str(ver), str(base), plats, []
+
+
 def check_uv_manifest_sync(
     root: Path = ROOT, *, _core: tuple[str, dict[str, Any]] | None = None
 ) -> list[str]:
-    """Verify Starter Scripts agree with ``core.py`` and each other on defaults and manifests."""
+    """Verify Starter Scripts agree with ``core.py`` and ``scripts/uv-manifest.json``."""
     pkg = root / "src" / "python_mcp_bootstrap"
     core_p, sh_p, ps1_p = pkg / "core.py", pkg / "bootstrap.sh", pkg / "bootstrap.ps1"
     errors = [f"missing starter script: {p}" for p in (sh_p, ps1_p) if not p.is_file()]
@@ -319,6 +359,9 @@ def check_uv_manifest_sync(
         return [*errors, f"cannot read constants from {core_p}"]
     if errors:
         return errors
+    m_ver, m_base, m_plats, m_errs = _read_uv_manifest(root / "scripts" / "uv-manifest.json")
+    if m_errs:
+        return m_errs
 
     vals = parsed[1]
     if missing := [k for k in _SYNC_KEYS if k not in vals]:
@@ -372,13 +415,13 @@ def check_uv_manifest_sync(
         )
         if sv.get("NEXT") != vals[nk]:
             errors.append(f"{lbl} next {sv.get('NEXT')!r} != core {vals[nk]!r}")
-    for k in ("UV_VERSION", "UV_DOWNLOAD_BASE"):
-        a, b = sh_v.get(k), ps1_v.get(k)
-        for lbl, val in (("bootstrap.sh", a), ("bootstrap.ps1", b)):
+    for k, want in (("UV_VERSION", m_ver), ("UV_DOWNLOAD_BASE", m_base)):
+        for lbl, sv in (("bootstrap.sh", sh_v), ("bootstrap.ps1", ps1_v)):
+            val = sv.get(k)
             if not val:
                 errors.append(f"{lbl} is missing {k}")
-        if a and b and a != b:
-            errors.append(f"bootstrap.sh {k} {a!r} != bootstrap.ps1 {k} {b!r}")
+            elif val != want:
+                errors.append(f"{lbl} {k} {val!r} != manifest {want!r}")
     sh_items = [
         ("bootstrap.sh", p, sh_v.get(f"UV_ARCHIVE_{s}"), sh_v.get(f"UV_SHA256_{s}"))
         for p, s in _SH_PLATS.items()
@@ -387,6 +430,8 @@ def check_uv_manifest_sync(
     for lbl, plat, arc, sha in (*sh_items, *ps_items):
         if not arc or not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
             errors.append(f"{lbl} {plat} has missing archive or invalid SHA-256")
+        elif (arc, sha) != m_plats[plat]:
+            errors.append(f"{lbl} {plat} {(arc, sha)!r} != manifest {m_plats[plat]!r}")
     return errors
 
 
