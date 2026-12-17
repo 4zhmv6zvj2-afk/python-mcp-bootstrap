@@ -104,6 +104,8 @@ def test_uv_manifest_sync_and_script_hygiene(tmp_path: Path) -> None:
     pkg.mkdir(parents=True)
     for src in (PKG_DIR / "core.py", BOOTSTRAP_SH, BOOTSTRAP_PS1):
         shutil.copyfile(src, pkg / src.name)
+    (scripts_dir := tmp_path / "scripts").mkdir(parents=True)
+    shutil.copyfile(ROOT / "scripts" / "uv-manifest.json", scripts_dir / "uv-manifest.json")
     sh_t = (pkg / "bootstrap.sh").read_text(encoding="utf-8")
     (pkg / "bootstrap.sh").write_text(
         sh_t.replace(_sh_var(sh_t, "UV_VERSION"), "0.99.0"), encoding="utf-8", newline="\n"
@@ -131,6 +133,7 @@ def test_bootstrap_ps1_structural_and_security_contract() -> None:
         '"--"',
         r"powershell -NoProfile -ExecutionPolicy Bypass -File .\bootstrap.ps1 --install-python",
         "Invoke-NativeCapture $GoodUv",
+        'Emit-ErrorReport "needs_uv" "unsupported Windows architecture for pinned uv download" $UV_INSTALL_TIP; exit 4',
     ]
     assert all(n in text for n in needles) and r"*\microsoft\windowsapps\*" in text.lower()
     assert 'next          = ".\\bootstrap.ps1 --install-python"' not in text
@@ -324,7 +327,13 @@ def test_bootstrap_sh_rejects_hash_mismatch_traversal_symlink_network_and_bad_ar
         tb / "uname", '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Plan9; else echo mips; fi\n'
     )
     ra = _run_sh(sm, ["--install-python"], tb, tmp_path / "home")
-    assert ra.returncode == 5 and "unsupported" in json.loads(ra.stdout)["detail"]
+    ra_payload = json.loads(ra.stdout)
+    assert (
+        ra.returncode == 4
+        and ra_payload["reason"] == "needs_uv"
+        and "unsupported" in ra_payload["detail"]
+        and "https://docs.astral.sh/uv/getting-started/installation/" in ra_payload["tip"]
+    )
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell script tests")

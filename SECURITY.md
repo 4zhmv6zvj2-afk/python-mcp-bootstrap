@@ -25,18 +25,21 @@ tokens, or exploit details in a public issue.
 
 - The bootstrap does not download Python unless the caller passes the explicit
   `--install-python` consent flag.
-- The bootstrap never runs `curl | sh` or `irm | iex`. After `--install-python`,
-  if `uv` is missing or too old, it downloads only the pinned `uv` release
-  archive over HTTPS, verifies its SHA-256 against an embedded checksum table,
-  and extracts `uv` into project-local `.uv-bin/` (rejecting path traversal
-  and symlinks). When automatic download is disabled, it returns a human `tip`
-  with the official uv installation docs link and stops. That tip is never
-  executed.
+- The bootstrap never runs `curl | sh` or `irm | iex`. Stage 2 (`core.py`)
+  never downloads `uv` itself. Stage 1 starter scripts (`bootstrap.sh`,
+  `bootstrap.ps1`), after `--install-python`, download only the pinned `uv`
+  release archive over HTTPS, verify its SHA-256 against the embedded manifest,
+  and extract only the `uv` binary into project-local `.uv-bin/` (checking
+  archive paths for traversal, and rejecting symlinks on POSIX). When
+  `MCP_BOOTSTRAP_NO_UV_DOWNLOAD=1` is set, or on an unsupported/non-glibc
+  platform, they return `needs_uv` (exit `4`) with a human `tip` linking the
+  official uv installation docs and stop; that tip is never executed.
 - The bootstrap never modifies the system Python or its site-packages.
 - The bootstrap does not use `shell=True` and has no shell executor.
 - A project `.venv` from another interpreter is moved aside, not deleted.
-- Credential-shaped values (URL userinfo on any scheme, key/value fields, and
-  Bearer headers) in command arguments and captured output are redacted before
+- Credential-shaped values (URL userinfo on any scheme,
+  `Authorization`/`Proxy-Authorization`/`Cookie`/`Set-Cookie` headers, and
+  `Bearer` tokens) in command arguments and captured output are redacted before
   they enter a report.
 - Project-local paths and path-like `install_args` may not escape the project
   root (absolute, Windows-rooted, and `..` values are rejected before any

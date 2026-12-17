@@ -300,7 +300,7 @@ if [ -z "$GOOD_UV" ]; then
             Linux:x86_64|Linux:amd64|Linux:aarch64|Linux:arm64)
                 emit_error_report "needs_uv" "uv is not installed and automatic download requires glibc on Linux" "tip" "$UV_INSTALL_TIP"; exit 4 ;;
         esac
-        emit_error_report "provision_failed" "unsupported OS/architecture for pinned uv download: ${UNAME_S}/${UNAME_M}"; exit 5
+        emit_error_report "needs_uv" "unsupported OS/architecture for pinned uv download: ${UNAME_S}/${UNAME_M}" "tip" "$UV_INSTALL_TIP"; exit 4
     fi
 
     TMP_WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/pmb-uv.XXXXXX")

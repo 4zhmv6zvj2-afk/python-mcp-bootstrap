@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -92,19 +93,26 @@ def _release_tree(root: Path, *, version: str = "0.1.0") -> None:
         "darwin-x86_64": ("uv-x86_64-apple-darwin.tar.gz", "2" * 64),
         "linux-x86_64": ("uv-x86_64-unknown-linux-gnu.tar.gz", "3" * 64),
         "linux-aarch64": ("uv-aarch64-unknown-linux-gnu.tar.gz", "4" * 64),
+        "windows-x86_64": ("uv-x86_64-pc-windows-msvc.zip", "5" * 64),
+        "windows-arm64": ("uv-aarch64-pc-windows-msvc.zip", "6" * 64),
     }
     sh_ent = "".join(
         f'UV_ARCHIVE_{k.upper().replace("-", "_")}="{v[0]}"\nUV_SHA256_{k.upper().replace("-", "_")}="{v[1]}"\n'
-        for k, v in shas.items()
+        for k, v in list(shas.items())[:4]
     )
+    manifest = {
+        "version": "0.13.7",
+        "download_base": (base_uv := "https://github.com/astral-sh/uv/releases/download"),
+        "platforms": {k: {"archive": v[0], "sha256": v[1]} for k, v in shas.items()},
+    }
     minor = ".".join(version.split(".")[:2]) + ".x"
     ps_nxt = r"powershell -NoProfile -ExecutionPolicy Bypass -File .\bootstrap.ps1 --install-python"
-    base_uv = "https://github.com/astral-sh/uv/releases/download"
     files = {
         "src/python_mcp_bootstrap/__init__.py": f'__version__ = "{version}"\n',
         "src/python_mcp_bootstrap/core.py": f'PIN = "3.15"\nREQUIRED: tuple[int, int, int] = (3, 12, 0)\nUV_MIN_FOR_PIN: tuple[int, int, int] = (0, 13, 0)\n_SH_NEXT_COMMAND = "./bootstrap.sh --install-python"\n_PS1_NEXT_COMMAND = {ps_nxt!r}\n',
         "src/python_mcp_bootstrap/bootstrap.sh": f'#!/bin/sh\nPIN="${{MCP_BOOTSTRAP_PIN:-${{PIN:-3.15}}}}"\nREQUIRED="${{MCP_BOOTSTRAP_REQUIRED:-${{REQUIRED:-3.12}}}}"\nUV_VERSION="0.13.7"\nUV_MIN_FOR_PIN="0.13.0"\nUV_DOWNLOAD_BASE="{base_uv}"\n{sh_ent}printf \'{{"next": "./bootstrap.sh --install-python"}}\\n\'\n',
         "src/python_mcp_bootstrap/bootstrap.ps1": f'$PIN = Get-BootstrapDefault "MCP_BOOTSTRAP_PIN" "PIN" "3.15"\n$REQUIRED = Get-BootstrapDefault "MCP_BOOTSTRAP_REQUIRED" "REQUIRED" "3.12"\n$UV_VERSION = "0.13.7"\n$UV_MIN_FOR_PIN = "0.13.0"\n$UV_DOWNLOAD_BASE = "{base_uv}"\n$UV_SHA256 = @{{\n    "windows-x86_64" = @("uv-x86_64-pc-windows-msvc.zip", "{"5" * 64}")\n    "windows-arm64"  = @("uv-aarch64-pc-windows-msvc.zip", "{"6" * 64}")\n}}\n$payload = @{{\n    next = "{ps_nxt}"\n}}\n',
+        "scripts/uv-manifest.json": json.dumps(manifest, indent=2) + "\n",
         "pyproject.toml": '[project]\nname = "python-mcp-bootstrap"\ndynamic = ["version"]\nrequires-python = ">=3.12"\nlicense = "MIT"\n[tool.hatch.version]\npath = "src/python_mcp_bootstrap/__init__.py"\n',
         ".python-version": "3.15\n",
         "CHANGELOG.md": f"# Changelog\n\n## {version} — 2026-01-01\n",
@@ -478,7 +486,21 @@ def test_starter_script_sync_drift_and_malformed_core(tmp_path: Path) -> None:
             "bootstrap.sh UV_DOWNLOAD_BASE",
         ),
         ("bootstrap.sh", "1" * 64, "not-a-sha", "bootstrap.sh darwin-arm64"),
+        ("bootstrap.sh", "1" * 64, "a" * 64, "bootstrap.sh darwin-arm64"),
+        (
+            "bootstrap.sh",
+            "uv-aarch64-apple-darwin.tar.gz",
+            "uv-other-darwin.tar.gz",
+            "bootstrap.sh darwin-arm64",
+        ),
         ("bootstrap.ps1", "5" * 64, "not-a-sha", "bootstrap.ps1 windows-x86_64"),
+        ("bootstrap.ps1", "5" * 64, "a" * 64, "bootstrap.ps1 windows-x86_64"),
+        (
+            "bootstrap.ps1",
+            "uv-x86_64-pc-windows-msvc.zip",
+            "uv-other-win.zip",
+            "bootstrap.ps1 windows-x86_64",
+        ),
         (
             "bootstrap.sh",
             "./bootstrap.sh --install-python",
@@ -533,3 +555,27 @@ def test_starter_script_sync_drift_and_malformed_core(tmp_path: Path) -> None:
             fp.read_text(encoding="utf-8").replace(line, ""), encoding="utf-8", newline="\n"
         )
         assert any(msg in e for e in check_uv_manifest_sync(tmp_path))
+
+    _release_tree(tmp_path)
+    mf_p = tmp_path / "scripts" / "uv-manifest.json"
+    orig_mf = json.loads(mf_p.read_text(encoding="utf-8"))
+    mf_p.unlink()
+    assert any("uv-manifest.json" in e for e in check_uv_manifest_sync(tmp_path))
+    mf_p.write_text("{not-json", encoding="utf-8")
+    assert any("uv-manifest.json" in e for e in check_uv_manifest_sync(tmp_path))
+
+    bad_mf_ver = {**orig_mf, "version": ""}
+    bad_mf_plat = {
+        **orig_mf,
+        "platforms": {
+            **orig_mf["platforms"],
+            "darwin-arm64": {"archive": "uv.tar.gz", "sha256": "bad"},
+        },
+    }
+    bad_mf_miss = {
+        **orig_mf,
+        "platforms": {k: v for k, v in orig_mf["platforms"].items() if k != "windows-arm64"},
+    }
+    for bad_obj in (["not-an-object"], bad_mf_ver, bad_mf_plat, bad_mf_miss):
+        mf_p.write_text(json.dumps(bad_obj), encoding="utf-8")
+        assert check_uv_manifest_sync(tmp_path)

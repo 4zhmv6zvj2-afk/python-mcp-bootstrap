@@ -240,7 +240,7 @@ if ($null -eq $GoodUv) {
     if (-not $canDl) {
         if ($VenvWarm) { Invoke-PythonHandoff $VenvPython $(if ($null -ne $GoodUv) { $GoodUv } else { "" }) }
         if ($noDl -in @("1", "true", "yes")) { Emit-ErrorReport "needs_uv" "uv is not installed and automatic download is disabled" $UV_INSTALL_TIP; exit 4 }
-        Emit-ErrorReport "provision_failed" "unsupported Windows architecture for pinned uv download"; exit 5
+        Emit-ErrorReport "needs_uv" "unsupported Windows architecture for pinned uv download" $UV_INSTALL_TIP; exit 4
     }
 
     $entry = $UV_SHA256[$platKey]; $archiveName = $entry[0]; $expectedSha = $entry[1]

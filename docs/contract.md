@@ -90,12 +90,16 @@ After explicit consent, `provision()` runs in this order:
    starting any subprocess; a missing `build_requirements` file returns
    `build_requirements_failed` (exit `5`), and a missing `requirements` file
    returns `runtime_requirements_failed` (exit `5`).
-3. Resolve `uv` (checking `MCP_BOOTSTRAP_UV`, `root / spec.uv_bin_dir`, all
-   `PATH` directories, and user-local install directories, preferring a
-   candidate at or above `UV_MIN_FOR_PIN`, or falling back to the first working
-   older candidate). If no `uv` exists, return `needs_uv` (exit `4`) with the
-   official install tip (Stage 1 starters handle SHA-256-verified `uv`
-   acquisition before invoking Stage 2).
+3. Resolve `uv` (`_discover_uv`: checks `MCP_BOOTSTRAP_UV`, `root / spec.uv_bin_dir`,
+   all `PATH` directories, and user-local install directories; when
+   creating/rebuilding a venv for a pin requiring `UV_MIN_FOR_PIN`, probes
+   candidates to prefer one `>= UV_MIN_FOR_PIN`, falling back to the first
+   working older candidate or the first executable candidate if version probing
+   fails; when `UV_MIN_FOR_PIN` is not required, such as in-place repair or
+   `--check`, selects the first executable candidate without probing). If no
+   `uv` exists, return `needs_uv` (exit `4`) with the official install tip
+   (Stage 1 starters handle SHA-256-verified `uv` acquisition before invoking
+   Stage 2).
    If `.venv` (including a dangling `.venv` symlink) needed replacement in step 1,
    move it aside now to `.venv.previous[-N]` (never deleted); a lock or OS error
    returns `venv_locked` (exit `5`).
@@ -177,7 +181,7 @@ or `uv` pre-installed can bootstrap from scratch without hunting system Python:
   - If `>= REQUIRED` and `--install-python` was passed (repair flow): checks `.uv-bin/`, all `PATH` directories, and standard user directories (`~/.local/bin`, `~/.cargo/bin`, plus `%LOCALAPPDATA%\uv` and WinGet links on Windows) for `uv >= UV_MIN_FOR_PIN`, or attempts a best-effort SHA-256-verified download into `.uv-bin/` when enabled and supported; even if download is disabled, unsupported (e.g., musl Linux), or fails offline, cleans up temporary files and still hands off to `<ENTRYPOINT>` so Stage 2 (`core.py`) can reuse a healthy `.venv` or report `needs_uv` if repair is required.
   - If `< REQUIRED`: records `found` so cold no-consent reports `python_too_old` (with `found`) instead of `python_missing`.
 - Cold path without `--install-python`: never searches system Python (`PATH`, Homebrew, `py -3`, `/usr/bin/python3`, or Windows Store stubs); downloads nothing, prints the typed consent JSON (`python_too_old` or `python_missing`, `needs_consent: true`, `card`, `pin`, `required`, `next`), and exits `3`. `bootstrap.sh` emits `"./bootstrap.sh --install-python"`, and `bootstrap.ps1` emits `"powershell -NoProfile -ExecutionPolicy Bypass -File .\bootstrap.ps1 --install-python"`.
-- Cold path with `--install-python`: resolves `uv >= UV_MIN_FOR_PIN` across `.uv-bin/`, all `PATH` directories, and user directories, or downloads the pinned `uv` release archive (returning `needs_uv` exit `4` with `tip` when `MCP_BOOTSTRAP_NO_UV_DOWNLOAD` is truthy or on non-glibc / musl Linux rather than downloading a glibc binary), verifies its SHA-256 against the embedded manifest (never `curl | sh` or `irm | iex`), checks for path traversal and symlinks, extracts `uv` into `.uv-bin/`, runs `uv python install <PIN>` into `.uv-python`, cleans up temporary files, and hands off via `uv run --no-project --python <PIN> <ENTRYPOINT> <forwarded args>`.
+- Cold path with `--install-python`: resolves `uv >= UV_MIN_FOR_PIN` across `.uv-bin/`, all `PATH` directories, and user directories, or downloads the pinned `uv` release archive (returning `needs_uv` exit `4` with `tip` when `MCP_BOOTSTRAP_NO_UV_DOWNLOAD` is truthy, on non-glibc / musl Linux rather than downloading a glibc binary, or on an unsupported OS/architecture), verifies its SHA-256 against the embedded manifest (never `curl | sh` or `irm | iex`), checks archive entry paths for traversal, rejects non-regular/symlink entries before and after extraction on POSIX in `bootstrap.sh`, stream-copies only the single `uv.exe` entry in `bootstrap.ps1`, installs `uv` into `.uv-bin/`, runs `uv python install <PIN>` into `.uv-python`, cleans up temporary files, and hands off via `uv run --no-project --python <PIN> <ENTRYPOINT> <forwarded args>`.
 - On handoff to `<ENTRYPOINT>`: `bootstrap.sh` exports `MCP_BOOTSTRAP_STARTER="sh"` right before `exec` on both direct Python (`handoff_python`) and `uv run` handoff paths; `bootstrap.ps1` sets `MCP_BOOTSTRAP_STARTER="ps1"` across both `Invoke-PythonHandoff` and the final `uv run` handoff and restores any prior value in `finally`, so downstream `bootstrap()` consent/repair cards preserve the active starter's `next` command. When `--install-python` resolves or downloads a usable `uv` binary, Stage 1 also exports `MCP_BOOTSTRAP_UV` with that resolved `uv` path (restored in `finally` in `bootstrap.ps1`). Subprocess error details are redacted for URL userinfo, `Authorization`/`Proxy-Authorization`/`Cookie`/`Set-Cookie` headers, and `Bearer` tokens, and tail-truncated to 2,000 characters.
 
 ## Non-negotiable safety properties
