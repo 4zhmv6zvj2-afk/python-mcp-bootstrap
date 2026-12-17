@@ -1,5 +1,80 @@
 # Changelog
 
+## 0.5.0 — 2026-12-17
+
+Two-stage bootstrap refactor splitting Python-free Stage 1 starter scripts (`bootstrap.sh`, `bootstrap.ps1`) from a Python 3.12+ Stage 2 `core.py`, adding offline `uv` manifest verification, and aligning starters, CI, and documentation.
+
+### Breaking Changes
+
+- **Python 3.12+ required at import time for vendored `core.py`:** `core.py`
+  now uses Python 3.12+ runtime syntax (for example, the `Version | None`
+  union in `Probe` at `core.py:24` raises `TypeError` on Python 3.9), and the
+  old Python 3.9 pre-install consent/report path in `core.py` has been removed.
+  Consumers supporting zero-Python or pre-3.12 hosts should vendor the Stage 1
+  starter scripts (`bootstrap.sh`, `bootstrap.ps1`) alongside `core.py` via
+  `--with-starters` or `--starters-dir`.
+- **`core.py` no longer downloads `uv`:** When `uv` is missing during
+  provisioning, Stage 2 returns `needs_uv` (exit `4`) with `tip` instead of
+  fetching `uv` itself. Pinned, SHA-256-verified `uv` downloads now live
+  exclusively in the Stage 1 starter scripts.
+- **Removed `BootstrapSpec.download_uv`, `UV_VERSION`, and `UV_SHA256`; updated
+  `find_uv` signature:** Passing `download_uv=...` to `BootstrapSpec` now raises
+  `TypeError`, and importing `UV_VERSION` or `UV_SHA256` from
+  `python_mcp_bootstrap` or `python_mcp_bootstrap.core` raises `ImportError`.
+  `find_uv` now accepts `uv_bin_dir` as a positional-or-keyword parameter:
+  `find_uv(root=None, uv_bin_dir=UV_BIN_DIR, *, min_version=UV_MIN_FOR_PIN)`.
+- **Missing continuation raises `ValueError`:** Calling `bootstrap()` on a
+  ready interpreter without `BootstrapSpec.package_main` or `main_fn` now raises
+  `ValueError` instead of self-re-execing or emitting `missing_continuation`
+  (exit `7`).
+- **Narrowed credential redaction:** `_redact()` in `core.py` and starter
+  script redaction now mask URL userinfo on any scheme,
+  `Authorization`/`Proxy-Authorization`/`Cookie`/`Set-Cookie` headers, and
+  `Bearer` tokens; generic `key=value` fields are no longer masked.
+- **Simplified `install_args` validation:** Streamlined `install_args`
+  checking while preserving project-local lexical path confinement, `file:` /
+  VCS `+file:` / PEP 508 `@` target checks, two-token `-C` /
+  `--config-setting*` guards, and venv-redirecting flag rejections.
+
+### Added
+
+- **Offline `uv` manifest source of truth (`scripts/uv-manifest.json`):**
+  Added `scripts/uv-manifest.json` as the canonical pinned `uv` version,
+  `https://` download base, and platform archive/SHA-256 manifest, enforced by
+  `scripts/release_check.py` against `bootstrap.sh` and `bootstrap.ps1` (#71).
+- **PowerShell native stderr capture (`Invoke-NativeCapture`):** Added
+  `Invoke-NativeCapture` and exit/error-preference guards in `bootstrap.ps1`
+  so native tool stderr does not terminate PowerShell 7+ callers with
+  `$ErrorActionPreference = "Stop"` (#66).
+
+### Changed
+
+- **Stage 1 starter scripts slimmed to project-local provisioning:** Focused
+  `bootstrap.sh` and `bootstrap.ps1` on project-local `.venv` / `.uv-python` /
+  `.uv-bin` provisioning, exported `MCP_BOOTSTRAP_UV` on `--install-python`,
+  stopped searching system Python paths, and handled unsupported OS/arch
+  cleanly (#67).
+- **Stage 2 `core.py` refactored for Python 3.12+:** Removed embedded `uv`
+  downloading/extraction and Python 3.9 compatibility shims from `core.py` and
+  `__init__.py`, and dropped the `py39-smoke` CI job (#68).
+- **Slimmed tooling, consolidated tests, and wired 2-stage CI example:**
+  Simplified `scripts/release_check.py`, `scripts/vendor.py`, and
+  `src/python_mcp_bootstrap/vendor.py`, consolidated the test suite, updated the
+  CI `example` job to vendor starters and run the two-stage `./bootstrap.sh`
+  flow, and polished project docs (#69).
+- **Documentation & release policy alignment:** Clarified network behavior
+  after `--install-python` in `README.md` (#65), and updated `SECURITY.md`,
+  `CODING_STANDARDS.md`, `docs/contract.md`, and `THREAT-MODEL.md` for the
+  two-stage architecture and offline `uv` manifest (#71).
+
+### Fixed
+
+- **POSIX system CA fallback & starter exit-code alignment:** Added POSIX
+  system CA bundle fallback for `urllib` prior to moving `uv` downloads into
+  Stage 1 `curl`/`wget` (#66), and aligned unsupported OS/architecture cold-path
+  exits in `bootstrap.sh` and `bootstrap.ps1` to `needs_uv` (exit `4`) with
+  `tip` (#71).
+
 ## 0.4.1 — 2026-12-17
 
 Packaged wheel vendoring, starter-context propagation with OS-aware `next` commands, `install_args` and musl/symlink hardening, and internal deepening of the vendoring, release-check, and bootstrap core seams.
