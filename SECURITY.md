@@ -27,13 +27,16 @@ tokens, or exploit details in a public issue.
   `--install-python` consent flag.
 - The bootstrap never runs `curl | sh` or `irm | iex`. Stage 2 (`core.py`)
   never downloads `uv` itself. Stage 1 starter scripts (`bootstrap.sh`,
-  `bootstrap.ps1`), after `--install-python`, download only the pinned `uv`
-  release archive over HTTPS, verify its SHA-256 against the embedded manifest,
-  and extract only the `uv` binary into project-local `.uv-bin/` (checking
-  archive paths for traversal, and rejecting symlinks on POSIX). When
-  `MCP_BOOTSTRAP_NO_UV_DOWNLOAD=1` is set, or on an unsupported/non-glibc
-  platform, they return `needs_uv` (exit `4`) with a human `tip` linking the
-  official uv installation docs and stop; that tip is never executed.
+  `bootstrap.ps1`), after `--install-python`, first look for a usable `uv`;
+  when one is already present, no download happens. Otherwise, they download
+  only the pinned `uv` release archive over HTTPS, verify its SHA-256 against
+  the embedded manifest, and extract only the `uv` binary into project-local
+  `.uv-bin/` (checking archive paths for traversal, and rejecting symlinks on
+  POSIX). When `uv` is missing or too old with `MCP_BOOTSTRAP_NO_UV_DOWNLOAD=1`
+  set or on an unsupported/non-glibc platform, cold installs return `needs_uv`
+  (exit `4`) with a human `tip` linking the official uv installation docs and
+  stop (while warm `.venv` repair flows hand off to Stage 2); that `tip` is
+  never executed.
 - The bootstrap never modifies the system Python or its site-packages.
 - The bootstrap does not use `shell=True` and has no shell executor.
 - A project `.venv` from another interpreter is moved aside, not deleted.

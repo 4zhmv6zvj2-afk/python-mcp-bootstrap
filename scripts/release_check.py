@@ -322,7 +322,7 @@ def _read_uv_manifest(
     ver, base = data.get("version"), data.get("download_base")
     if not isinstance(ver, str) or not ver.strip():
         errors.append(f"uv manifest {manifest_p} has invalid or missing 'version'")
-    if not isinstance(base, str) or not base.strip():
+    if not isinstance(base, str) or not base.startswith("https://"):
         errors.append(f"uv manifest {manifest_p} has invalid or missing 'download_base'")
     plats_raw = data.get("platforms")
     if not isinstance(plats_raw, dict):

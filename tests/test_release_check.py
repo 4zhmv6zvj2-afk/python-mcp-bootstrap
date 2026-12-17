@@ -98,7 +98,8 @@ def _release_tree(root: Path, *, version: str = "0.1.0") -> None:
     }
     sh_ent = "".join(
         f'UV_ARCHIVE_{k.upper().replace("-", "_")}="{v[0]}"\nUV_SHA256_{k.upper().replace("-", "_")}="{v[1]}"\n'
-        for k, v in list(shas.items())[:4]
+        for k, v in shas.items()
+        if not k.startswith("windows-")
     )
     manifest = {
         "version": "0.13.7",
@@ -538,7 +539,7 @@ def test_starter_script_sync_drift_and_malformed_core(tmp_path: Path) -> None:
             "missing starter sync constants",
         ),
     ):
-        (pkg / "core.py").write_text(src, encoding="utf-8")
+        (pkg / "core.py").write_text(src, encoding="utf-8", newline="\n")
         assert any(msg in e for e in check_uv_manifest_sync(tmp_path))
 
     _release_tree(tmp_path)
@@ -561,10 +562,11 @@ def test_starter_script_sync_drift_and_malformed_core(tmp_path: Path) -> None:
     orig_mf = json.loads(mf_p.read_text(encoding="utf-8"))
     mf_p.unlink()
     assert any("uv-manifest.json" in e for e in check_uv_manifest_sync(tmp_path))
-    mf_p.write_text("{not-json", encoding="utf-8")
+    mf_p.write_text("{not-json", encoding="utf-8", newline="\n")
     assert any("uv-manifest.json" in e for e in check_uv_manifest_sync(tmp_path))
 
     bad_mf_ver = {**orig_mf, "version": ""}
+    bad_mf_base = {**orig_mf, "download_base": "http://example.invalid/uv"}
     bad_mf_plat = {
         **orig_mf,
         "platforms": {
@@ -577,5 +579,7 @@ def test_starter_script_sync_drift_and_malformed_core(tmp_path: Path) -> None:
         "platforms": {k: v for k, v in orig_mf["platforms"].items() if k != "windows-arm64"},
     }
     for bad_obj in (["not-an-object"], bad_mf_ver, bad_mf_plat, bad_mf_miss):
-        mf_p.write_text(json.dumps(bad_obj), encoding="utf-8")
+        mf_p.write_text(json.dumps(bad_obj), encoding="utf-8", newline="\n")
         assert check_uv_manifest_sync(tmp_path)
+    mf_p.write_text(json.dumps(bad_mf_base), encoding="utf-8", newline="\n")
+    assert any("download_base" in e for e in check_uv_manifest_sync(tmp_path))

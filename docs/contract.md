@@ -143,7 +143,7 @@ file is left exactly as it was (including when it is absent).
 | `0` | — | Handoff or in-process continuation succeeded |
 | `2` | `python_flag_missing` | `--python` had no value |
 | `3` | `python_too_old`, `python_missing` | No usable interpreter and no consent (starter scripts emit `python_missing` when no Python is found) |
-| `4` | `needs_uv` | Consent was given, but uv is not installed; `tip` carries the official install instructions |
+| `4` | `needs_uv` | Consent was given, but no usable `uv` is installed (Stage 2, or Stage 1 cold install with `MCP_BOOTSTRAP_NO_UV_DOWNLOAD=1`, an unsupported OS/architecture, or non-glibc Linux); `tip` carries the official install instructions |
 | `5` | `provision_failed`, `venv_locked`, `pin_write_failed`, `verify_import_failed`, `build_requirements_failed`, `runtime_requirements_failed` | Provisioning, verification, pin write, or a hash-pinned requirements install failed; `verify_import_failed` is reported when an explicitly chosen interpreter cannot import `verify_import`; `build_requirements_failed` and `runtime_requirements_failed` stop before the project install |
 | `6` | `needs_install` | Existing venv is missing the app/MCP; consent is needed to repair it |
 | `8` | `exec_failed` | The chosen interpreter could not be started (for example it vanished between probe and exec). A JSON report with a redacted `detail` is written; no traceback escapes |
