@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -87,3 +88,119 @@ def test_prepare_release_and_draft_immutability_guards() -> None:
         r for r in _runs(_load("publish.yml"), "publish") if ".draft" in r and ".immutable" in r
     )
     assert "still a draft" in guard and "not immutable" in guard
+
+
+def test_all_workflows_pin_shas_disable_checkout_creds_and_stay_read_only() -> None:
+    sha_re = re.compile(r"^.+@[0-9a-f]{40}$")
+    files = sorted(WORKFLOWS.glob("*.yml"))
+    assert files
+    for wf in files:
+        doc = _load(wf.name)
+        perms = doc.get("permissions")
+        assert perms == "read-all" or (isinstance(perms, dict) and perms == {"contents": "read"}), (
+            f"{wf.name} top-level permissions must be read-only, got {perms!r}"
+        )
+        for job_name, job in doc["jobs"].items():
+            if "uses" in job:
+                assert sha_re.fullmatch(str(job["uses"])), (
+                    f"{wf.name}:{job_name} uses unpinned ref {job['uses']!r}"
+                )
+            for step in job.get("steps", []):
+                uses = str(step.get("uses", ""))
+                if not uses:
+                    continue
+                assert sha_re.fullmatch(uses), f"{wf.name}:{job_name} uses unpinned ref {uses!r}"
+                if uses.startswith("actions/checkout@"):
+                    persist = step.get("with", {}).get("persist-credentials")
+                    assert str(persist).lower() == "false", (
+                        f"{wf.name}:{job_name} checkout must set persist-credentials: false"
+                    )
+
+
+def test_security_and_reproduce_workflows_exist_with_least_privilege() -> None:
+    zizmor = _load("zizmor.yml")
+    z_job = zizmor["jobs"]["zizmor"]
+    assert z_job["runs-on"] == "ubuntu-24.04"
+    assert z_job["permissions"] == {
+        "contents": "read",
+        "security-events": "write",
+        "actions": "read",
+    }
+    z_steps = [
+        s for s in _steps(zizmor, "zizmor") if "zizmorcore/zizmor-action@" in str(s.get("uses", ""))
+    ]
+    assert len(z_steps) == 2
+    assert z_steps[0]["with"]["advanced-security"] == "true"
+    assert z_steps[1]["with"]["advanced-security"] == "false"
+    assert z_steps[1]["with"]["annotations"] == "true"
+    assert all(s["with"]["fail-on-no-inputs"] == "true" for s in z_steps)
+
+    osv = _load("osv-scanner.yml")
+    o_job = osv["jobs"]["scan-locks"]
+    assert o_job["permissions"] == {
+        "contents": "read",
+        "security-events": "write",
+        "actions": "read",
+    }
+    assert "google/osv-scanner-action/" in str(o_job["uses"])
+    assert o_job["with"]["upload-sarif"] == "true"
+    assert o_job["with"]["fail-on-vuln"] == "false"
+    scan_args = str(o_job["with"]["scan-args"])
+    for lockfile in (
+        "requirements-build.txt",
+        "requirements-ci.txt",
+        "requirements-test312.txt",
+        "requirements-uv.txt",
+    ):
+        assert f"--lockfile={lockfile}" in scan_args
+
+    repro = _load("reproduce.yml")
+    r_job = repro["jobs"]["reproduce"]
+    assert "permissions" not in r_job
+    assert repro["permissions"] == {"contents": "read"}
+    assert "schedule" in repro["on"] and "workflow_dispatch" in repro["on"]
+    r_runs = _runs(repro, "reproduce")
+    assert all("gh release upload" not in r for r in r_runs)
+    assert any("sha256sum -c SHA256SUMS" in r for r in r_runs)
+    assert any("merge-base --is-ancestor" in r for r in r_runs)
+
+
+def test_ci_concurrency_shellcheck_hygiene_and_reproducible_release_parity() -> None:
+    ci = _load("ci.yml")
+    conc = ci.get("concurrency", {})
+    assert conc.get("group") == "${{ github.workflow }}-${{ github.ref }}"
+    assert "github.ref_type != 'tag'" in str(conc.get("cancel-in-progress", ""))
+
+    pkg_steps = _steps(ci, "package")
+    pkg_runs = _runs(ci, "package")
+    assert any(
+        "shellcheck src/python_mcp_bootstrap/bootstrap.sh scripts/ci_failed_log.sh" in r
+        for r in pkg_runs
+    )
+    rel_step = next(s for s in pkg_steps if "scripts/release_check.py" in str(s.get("run", "")))
+    assert "if" not in rel_step
+    assert "hygiene" in str(rel_step.get("name", "")).lower()
+
+    prep = _load("prepare-release.yml")
+    repro = _load("reproduce.yml")
+    assert (
+        prep["jobs"]["prepare"]["runs-on"]
+        == repro["jobs"]["reproduce"]["runs-on"]
+        == "ubuntu-24.04"
+    )
+    for doc, job in ((prep, "prepare"), (repro, "reproduce")):
+        runs = _runs(doc, job)
+        assert any("SOURCE_DATE_EPOCH=" in r and "GITHUB_ENV" in r for r in runs)
+        assert any("python scripts/reproducible_build.py --outdir " in r for r in runs)
+
+    for wf_name, job_name in (
+        ("prepare-release.yml", "prepare"),
+        ("publish.yml", "publish"),
+        ("sign-release.yml", "sign"),
+    ):
+        cosign_step = next(
+            s
+            for s in _steps(_load(wf_name), job_name)
+            if "sigstore/cosign-installer@" in str(s.get("uses", ""))
+        )
+        assert cosign_step["with"]["cosign-release"] == "v3.1.5"

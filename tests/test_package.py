@@ -140,3 +140,118 @@ def test_wheel_build_install_and_vendor_smoke(tmp_path: Path) -> None:
         == meta["commit"]
     )
     run_v([*base, "--check"], cons)
+
+
+def test_reproducible_build_epoch_resolution_and_double_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from scripts import reproducible_build as rb
+
+    assert rb.resolve_epoch(123456, root=tmp_path, env={}) == 123456
+    assert rb.resolve_epoch(None, root=tmp_path, env={"SOURCE_DATE_EPOCH": "1700000000"}) == (
+        1700000000
+    )
+    with pytest.raises(ValueError, match="non-negative"):
+        rb.resolve_epoch(-1, root=tmp_path, env={})
+    for bad in ("", "abc", "-5", "12.3", "+10"):
+        with pytest.raises(ValueError, match="SOURCE_DATE_EPOCH"):
+            rb.resolve_epoch(None, root=tmp_path, env={"SOURCE_DATE_EPOCH": bad})
+
+    monkeypatch.setattr(
+        rb.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="1700000001\n", stderr=""),
+    )
+    assert rb.resolve_epoch(None, root=tmp_path, env={}) == 1700000001
+    monkeypatch.setattr(
+        rb.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 1, stdout="", stderr="not a repo"),
+    )
+    with pytest.raises(RuntimeError, match="SOURCE_DATE_EPOCH"):
+        rb.resolve_epoch(None, root=tmp_path, env={})
+
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    build_dir = tmp_path / "build"
+
+    def make_runner(
+        *, second_wheel: bytes = b"whl", include_sdist: bool = True, fail_on: int | None = None
+    ) -> object:
+        def runner(
+            cmd: list[str], *, cwd: Path, env: dict[str, str]
+        ) -> subprocess.CompletedProcess[str]:
+            del cwd
+            calls.append((cmd, env))
+            idx = len(calls)
+            if fail_on == idx:
+                return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="build boom")
+            assert not build_dir.exists()
+            build_dir.mkdir(parents=True)
+            (build_dir / "stale").write_text("x", encoding="utf-8")
+            out = Path(cmd[cmd.index("--outdir") + 1])
+            (out / "pkg-0.1.0-py3-none-any.whl").write_bytes(b"whl" if idx == 1 else second_wheel)
+            if include_sdist:
+                (out / "pkg-0.1.0.tar.gz").write_bytes(b"sdist")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        return runner
+
+    outdir = tmp_path / "dist"
+    calls.clear()
+    rc = rb.reproducible_build(
+        outdir,
+        epoch=1700000000,
+        root=tmp_path,
+        runner=make_runner(),  # type: ignore[arg-type]
+    )
+    assert rc == 0 and len(calls) == 2 and not build_dir.exists()
+    assert all(env["SOURCE_DATE_EPOCH"] == "1700000000" for _, env in calls)
+    assert {p.name for p in outdir.iterdir()} == {
+        "pkg-0.1.0-py3-none-any.whl",
+        "pkg-0.1.0.tar.gz",
+    }
+    assert "match" in capsys.readouterr().out.lower()
+
+    bad_out = tmp_path / "bad-dist"
+    calls.clear()
+    rc_bad = rb.reproducible_build(
+        bad_out,
+        epoch=1700000000,
+        root=tmp_path,
+        runner=make_runner(second_wheel=b"different"),  # type: ignore[arg-type]
+    )
+    assert rc_bad == 1 and not bad_out.exists() and not build_dir.exists()
+    assert "mismatch" in capsys.readouterr().err.lower()
+
+    miss_out = tmp_path / "miss-dist"
+    calls.clear()
+    rc_miss = rb.reproducible_build(
+        miss_out,
+        epoch=1700000000,
+        root=tmp_path,
+        runner=make_runner(include_sdist=False),  # type: ignore[arg-type]
+    )
+    assert rc_miss == 1 and not miss_out.exists()
+    assert "tar.gz" in capsys.readouterr().err
+
+    fail_out = tmp_path / "fail-dist"
+    calls.clear()
+    rc_fail = rb.reproducible_build(
+        fail_out,
+        epoch=1700000000,
+        root=tmp_path,
+        runner=make_runner(fail_on=1),  # type: ignore[arg-type]
+    )
+    assert rc_fail == 1 and not fail_out.exists()
+    assert "build boom" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        rb.main(["--help"])
+    assert exc.value.code == 0
+    capsys.readouterr()
+
+    monkeypatch.setattr(rb, "reproducible_build", lambda *_a, **_kw: 0)
+    assert rb.main(["--outdir", str(outdir), "--epoch", "1700000000"]) == 0
+    monkeypatch.undo()
+    assert rb.main(["--outdir", str(bad_out), "--epoch", "-1"]) == 1
+    assert "non-negative" in capsys.readouterr().err

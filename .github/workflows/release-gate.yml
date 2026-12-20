@@ -18,10 +18,12 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.15.2"
       - name: Verify tag and release assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/release_check.py --tag "${{ github.event.release.tag_name }}"
+          TAG: ${{ github.event.release.tag_name }}
+        run: python scripts/release_check.py --tag "$TAG"

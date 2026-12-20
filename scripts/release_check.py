@@ -20,7 +20,33 @@ from pathlib import Path
 from typing import Any, Protocol
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCAL_PATTERNS = ("/Volumes/", "/Users/", "gho_", "github_pat_")
+LOCAL_PATTERNS = ("/Volumes/", "/Users/", "ghp_", "gho_", "github_pat_")
+ALLOWED_PATH_SEGMENTS = frozenset({"student", "example", "alice", "bob", "user", "you"})
+_LOCAL_NOTE_EXACT = frozenset({"NOTES.local", "LOCAL-NOTES.md"})
+_PATH_PATTERN = re.compile(r"/(Users|Volumes|home)/([A-Za-z0-9][A-Za-z0-9._-]*)")
+_SECRET_PATTERN = re.compile(
+    "|".join(
+        (
+            "BEGIN ([A-Z]+ )?PR" + "IVATE KEY",
+            r"(?<![A-Za-z0-9_-])(?:"
+            + "gh"
+            + "p|"
+            + "gh"
+            + "o|"
+            + "gh"
+            + "u|"
+            + "gh"
+            + "s|"
+            + "gh"
+            + "r"
+            + r")_[A-Za-z0-9]{16,}",
+            r"(?<![A-Za-z0-9_-])" + "github_" + r"pat_[A-Za-z0-9_]{16,}",
+            r"(?<![A-Za-z0-9_-])" + "sk" + r"-(?:or-v1-[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{20,})",
+            r"(?<![A-Za-z0-9_-])(?:" + "AK" + "IA|" + "AS" + r"IA)[0-9A-Z]{16}",
+            r"(?<![A-Za-z0-9_-])" + "xo" + r"x[abposr]-[A-Za-z0-9-]{10,}",
+        )
+    )
+)
 _SYNC_KEYS = ("PIN", "REQUIRED", "UV_MIN_FOR_PIN", "_SH_NEXT_COMMAND", "_PS1_NEXT_COMMAND")
 _SH_PLATS = {
     "darwin-arm64": "DARWIN_ARM64",
@@ -450,6 +476,48 @@ def _version_config_errors(project: dict[str, object], tool: dict[str, object]) 
     return errors
 
 
+def check_repo_hygiene(root: Path = ROOT) -> list[str]:
+    """Scan Git-tracked files for local notes, machine paths, and secret material."""
+    listed = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z"],
+        capture_output=True,
+        check=False,
+    )
+    if listed.returncode != 0:
+        return []
+    findings: list[str] = []
+    for rel in listed.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        if not rel:
+            continue
+        name = Path(rel).name
+        if name.lower().endswith(".local.md") or name in _LOCAL_NOTE_EXACT:
+            findings.append(f"local note must stay untracked: {rel}; run git rm --cached {rel}")
+        if rel == "scripts/release_check.py":
+            continue
+        try:
+            raw = (root / rel).read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for match in _PATH_PATTERN.finditer(line):
+                if match.group(2).lower() not in ALLOWED_PATH_SEGMENTS:
+                    findings.append(
+                        f"machine-specific path in {rel}:{lineno}: {match.group(0)}; "
+                        "use a documented placeholder such as user/example or remove it"
+                    )
+            if _SECRET_PATTERN.search(line):
+                findings.append(
+                    f"secret material in {rel}:{lineno}; remove credential material from tracked files"
+                )
+    return findings
+
+
 def run_check(
     root: Path = ROOT,
     *,
@@ -551,17 +619,7 @@ def run_check(
             failures.append("not a Git checkout")
         elif st.stdout.strip():
             failures.append("working tree is dirty")
-    if (listed := _git(root, "ls-files")).returncode == 0:
-        for name in listed.stdout.splitlines():
-            if name == "scripts/release_check.py":
-                continue
-            try:
-                low = (root / name).read_text(encoding="utf-8").lower()
-            except (OSError, UnicodeDecodeError):
-                continue
-            for pat in LOCAL_PATTERNS:
-                if pat.lower() in low:
-                    failures.append(f"machine-specific path or secret in {name}: {pat}")
+    failures.extend(check_repo_hygiene(root))
     return CheckResult(failures=failures, skips=skips)
 
 

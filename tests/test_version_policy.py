@@ -94,7 +94,7 @@ def test_ci_matrix_and_jobs_follow_version_policy() -> None:
     exact_pins: set[str] = set()
     rel_jobs = [
         (d := _load(w), next(iter(d["jobs"])))
-        for w in ("prepare-release.yml", "publish.yml", "release-gate.yml")
+        for w in ("prepare-release.yml", "publish.yml", "release-gate.yml", "reproduce.yml")
     ]
     for doc, job in ((ci, "package"), (ci, "sdist-suite"), *rel_jobs):
         setup = _setup_python(doc, job)
