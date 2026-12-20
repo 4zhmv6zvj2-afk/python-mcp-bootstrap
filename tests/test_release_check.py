@@ -591,7 +591,9 @@ def test_repo_hygiene_paths_secrets_local_notes_and_binaries(tmp_path: Path) -> 
     flagged_paths = {
         "home_jdoe.txt": "/" + "home" + "/jdoe/proj\n",
         "users_jdoe.txt": "/" + "Users" + "/jdoe/proj\n",
+        "users_jdoe_lower.txt": "/" + "users" + "/jdoe/proj\n",
         "volumes_ext.txt": "/" + "Volumes" + "/ext/data\n",
+        "volumes_ext_lower.txt": "/" + "volumes" + "/ext/data\n",
     }
     allowed_paths = [
         "/" + "home" + f"/{seg}/proj"
@@ -599,6 +601,7 @@ def test_repo_hygiene_paths_secrets_local_notes_and_binaries(tmp_path: Path) -> 
     ] + [
         "/" + "Users" + "/alice/proj",
         "/" + "Users" + "/user/proj",
+        "/" + "users" + "/alice/proj",
     ]
     flagged_secrets = {
         "pem_rsa.txt": "-----" + "BEGIN RSA " + "PRIVATE KEY-----\n",
@@ -643,3 +646,22 @@ def test_repo_hygiene_paths_secrets_local_notes_and_binaries(tmp_path: Path) -> 
         tok not in Path(release_check.__file__).read_text(encoding="utf-8") for tok in (".github",)
     )
     assert "ghp_" in release_check.LOCAL_PATTERNS
+
+
+def test_repo_hygiene_skips_symlinks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _release_tree(repo)
+    outside = tmp_path / "outside.txt"
+    outside.write_text(
+        "/" + "Users" + "/jdoe/secret\ntok=" + "gh" + "p_" + "A" * 20 + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    try:
+        (repo / "ext_link.txt").symlink_to(outside)
+        (repo / "broken_link.txt").symlink_to(tmp_path / "does-not-exist.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are unavailable on this host")
+    _init_git(repo)
+    findings = release_check.check_repo_hygiene(repo)
+    assert not any("ext_link.txt" in f or "broken_link.txt" in f for f in findings)

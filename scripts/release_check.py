@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCAL_PATTERNS = ("/Volumes/", "/Users/", "ghp_", "gho_", "github_pat_")
 ALLOWED_PATH_SEGMENTS = frozenset({"student", "example", "alice", "bob", "user", "you"})
 _LOCAL_NOTE_EXACT = frozenset({"NOTES.local", "LOCAL-NOTES.md"})
-_PATH_PATTERN = re.compile(r"/(Users|Volumes|home)/([A-Za-z0-9][A-Za-z0-9._-]*)")
+_PATH_PATTERN = re.compile(r"/(Users|Volumes|home)/([A-Za-z0-9][A-Za-z0-9._-]*)", re.IGNORECASE)
 _SECRET_PATTERN = re.compile(
     "|".join(
         (
@@ -494,8 +494,11 @@ def check_repo_hygiene(root: Path = ROOT) -> list[str]:
             findings.append(f"local note must stay untracked: {rel}; run git rm --cached {rel}")
         if rel == "scripts/release_check.py":
             continue
+        path = root / rel
+        if path.is_symlink() or not path.is_file():
+            continue
         try:
-            raw = (root / rel).read_bytes()
+            raw = path.read_bytes()
         except OSError:
             continue
         if b"\x00" in raw:
@@ -509,7 +512,8 @@ def check_repo_hygiene(root: Path = ROOT) -> list[str]:
                 if match.group(2).lower() not in ALLOWED_PATH_SEGMENTS:
                     findings.append(
                         f"machine-specific path in {rel}:{lineno}: {match.group(0)}; "
-                        "use a documented placeholder such as user/example or remove it"
+                        "use a documented placeholder such as student/example/alice/bob/user/you "
+                        "or remove it"
                     )
             if _SECRET_PATTERN.search(line):
                 findings.append(

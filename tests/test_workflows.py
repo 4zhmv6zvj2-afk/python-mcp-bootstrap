@@ -163,6 +163,15 @@ def test_security_and_reproduce_workflows_exist_with_least_privilege() -> None:
     assert all("gh release upload" not in r for r in r_runs)
     assert any("sha256sum -c SHA256SUMS" in r for r in r_runs)
     assert any("merge-base --is-ancestor" in r for r in r_runs)
+    resolve_step = next(s for s in _steps(repro, "reproduce") if s.get("id") == "release")
+    err_lines = [line for line in str(resolve_step["run"]).splitlines() if "::error::" in line]
+    invalid_tag_err = next(line for line in err_lines if "invalid release tag" in line)
+    assert "$tag" not in invalid_tag_err and "${tag}" not in invalid_tag_err
+    verify_step = next(
+        s for s in _steps(repro, "reproduce") if "merge-base --is-ancestor" in str(s.get("run", ""))
+    )
+    assert "GH_TOKEN" in verify_step.get("env", {})
+    assert "gh api" in str(verify_step["run"]) and ".default_branch" in str(verify_step["run"])
 
 
 def test_ci_concurrency_shellcheck_hygiene_and_reproducible_release_parity() -> None:
@@ -192,6 +201,27 @@ def test_ci_concurrency_shellcheck_hygiene_and_reproducible_release_parity() -> 
         runs = _runs(doc, job)
         assert any("SOURCE_DATE_EPOCH=" in r and "GITHUB_ENV" in r for r in runs)
         assert any("python scripts/reproducible_build.py --outdir " in r for r in runs)
+
+    prep_steps = _steps(prep, "prepare")
+    idx_epoch = next(
+        i for i, s in enumerate(prep_steps) if "SOURCE_DATE_EPOCH=" in str(s.get("run", ""))
+    )
+    idx_build = next(
+        i
+        for i, s in enumerate(prep_steps)
+        if "scripts/reproducible_build.py" in str(s.get("run", ""))
+    )
+    idx_sums = next(i for i, s in enumerate(prep_steps) if s.get("name") == "Write SHA256SUMS")
+    idx_upload = next(
+        i for i, s in enumerate(prep_steps) if s.get("name") == "Upload release artifacts"
+    )
+    idx_attest = next(
+        i for i, s in enumerate(prep_steps) if s.get("name") == "Attest build provenance"
+    )
+    idx_sign = next(
+        i for i, s in enumerate(prep_steps) if s.get("name") == "Sign release artifacts"
+    )
+    assert idx_epoch < idx_build < idx_sums < idx_upload < idx_attest < idx_sign
 
     for wf_name, job_name in (
         ("prepare-release.yml", "prepare"),
