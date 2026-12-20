@@ -22,7 +22,7 @@ concurrency:
 jobs:
   prepare:
     name: Prepare draft release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
       contents: write  # create the draft and attach assets
@@ -37,6 +37,7 @@ jobs:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - name: Restore annotated release tag
         shell: bash
@@ -54,8 +55,11 @@ jobs:
       - name: Release invariants (pre-build)
         run: python scripts/release_check.py
 
-      - name: Build wheel and sdist
-        run: python -m build --no-isolation
+      - name: Set SOURCE_DATE_EPOCH from the tagged commit
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Build wheel and sdist (reproducible double-build)
+        run: python scripts/reproducible_build.py --outdir dist
 
       - name: Write SHA256SUMS
         working-directory: dist
@@ -93,10 +97,14 @@ jobs:
           subject-path: "dist/*"
 
       - name: Write provenance file
-        run: cp "${{ steps.attest.outputs.bundle-path }}" dist/provenance.intoto.jsonl
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE_PATH" dist/provenance.intoto.jsonl
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: "v3.1.5"
 
       - name: Sign release artifacts
         working-directory: dist

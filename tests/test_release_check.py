@@ -316,7 +316,7 @@ def test_tree_hygiene_changelog_security_policy_and_git_checks(tmp_path: Path) -
     _release_tree(tmp_path)
     assert any("not a Git checkout" in f for f in _rc(tmp_path, allow_dirty=False).failures)
     (tmp_path / "notes.txt").write_text(
-        "built in " + "/Vol" + "umes/ext\ncloned in " + "/Us" + "ers/alice\n", encoding="utf-8"
+        "built in " + "/Vol" + "umes/ext\ncloned in " + "/Us" + "ers/jdoe\n", encoding="utf-8"
     )
     (tmp_path / "scripts" / "release_check.py").write_text(
         "/Vol" + "umes/ignored\n", encoding="utf-8"
@@ -583,3 +583,85 @@ def test_starter_script_sync_drift_and_malformed_core(tmp_path: Path) -> None:
         assert check_uv_manifest_sync(tmp_path)
     mf_p.write_text(json.dumps(bad_mf_base), encoding="utf-8", newline="\n")
     assert any("download_base" in e for e in check_uv_manifest_sync(tmp_path))
+
+
+def test_repo_hygiene_paths_secrets_local_notes_and_binaries(tmp_path: Path) -> None:
+    _release_tree(tmp_path)
+
+    flagged_paths = {
+        "home_jdoe.txt": "/" + "home" + "/jdoe/proj\n",
+        "users_jdoe.txt": "/" + "Users" + "/jdoe/proj\n",
+        "users_jdoe_lower.txt": "/" + "users" + "/jdoe/proj\n",
+        "volumes_ext.txt": "/" + "Volumes" + "/ext/data\n",
+        "volumes_ext_lower.txt": "/" + "volumes" + "/ext/data\n",
+    }
+    allowed_paths = [
+        "/" + "home" + f"/{seg}/proj"
+        for seg in ("student", "example", "alice", "bob", "user", "you")
+    ] + [
+        "/" + "Users" + "/alice/proj",
+        "/" + "Users" + "/user/proj",
+        "/" + "users" + "/alice/proj",
+    ]
+    flagged_secrets = {
+        "pem_rsa.txt": "-----" + "BEGIN RSA " + "PRIVATE KEY-----\n",
+        "pem_generic.txt": "-----" + "BEGIN " + "PRIVATE KEY-----\n",
+        "gh_p.txt": "tok=" + "gh" + "p_" + "A" * 20 + "\n",
+        "gh_o.txt": "tok=" + "gh" + "o_" + "B" * 20 + "\n",
+        "gh_pat.txt": "tok=" + "github_" + "pat_" + "C" * 20 + "\n",
+        "sk_tok.txt": "key=" + "sk" + "-" + "D" * 24 + "\n",
+        "aws_tok.txt": "cred=" + "AK" + "IA" + "0123456789ABCDEF\n",
+        "slack_b.txt": "t=" + "xo" + "xb-" + "1234567890-abc\n",
+        "slack_p.txt": "t=" + "xo" + "xp-" + "1234567890-xyz\n",
+    }
+    benign_lines = [
+        "Credential=" + "AK" + "IA12345",
+        "di" + "sk-check and ta" + "sk-runner and ma" + "sk-" + "a" * 24,
+        *allowed_paths,
+    ]
+    local_notes = ("scratch.local.md", "docs/foo.local.md", "NOTES.local", "LOCAL-NOTES.md")
+
+    for name, body in (*flagged_paths.items(), *flagged_secrets.items()):
+        (tmp_path / name).write_text(body, encoding="utf-8", newline="\n")
+    (tmp_path / "benign.txt").write_text("\n".join(benign_lines) + "\n", encoding="utf-8")
+    (tmp_path / "blob.bin").write_bytes(
+        b"\x00\x01" + ("/" + "Users" + "/jdoe " + "gh" + "p_" + "A" * 20).encode("utf-8")
+    )
+    for note in local_notes:
+        p = tmp_path / note
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("private note\n", encoding="utf-8", newline="\n")
+    _init_git(tmp_path)
+
+    findings = release_check.check_repo_hygiene(tmp_path)
+    for name in flagged_paths:
+        assert any(name in f and "machine-specific path" in f for f in findings), name
+    for name in flagged_secrets:
+        assert any(name in f and "secret material" in f for f in findings), name
+    for note in local_notes:
+        assert any(note in f and "git rm --cached" in f for f in findings), note
+    assert not any("benign.txt" in f for f in findings)
+    assert not any("blob.bin" in f for f in findings)
+    assert all(
+        tok not in Path(release_check.__file__).read_text(encoding="utf-8") for tok in (".github",)
+    )
+    assert "ghp_" in release_check.LOCAL_PATTERNS
+
+
+def test_repo_hygiene_skips_symlinks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _release_tree(repo)
+    outside = tmp_path / "outside.txt"
+    outside.write_text(
+        "/" + "Users" + "/jdoe/secret\ntok=" + "gh" + "p_" + "A" * 20 + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    try:
+        (repo / "ext_link.txt").symlink_to(outside)
+        (repo / "broken_link.txt").symlink_to(tmp_path / "does-not-exist.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are unavailable on this host")
+    _init_git(repo)
+    findings = release_check.check_repo_hygiene(repo)
+    assert not any("ext_link.txt" in f or "broken_link.txt" in f for f in findings)

@@ -24,3 +24,15 @@ Use the canonical terms in [GLOSSARY.md](GLOSSARY.md) consistently across symbol
 ## Contract and threat-model alignment
 
 Changes to exit codes, JSON report shapes, consent gates, subprocess invocation, or credential redaction land in the same PR as matching updates to [docs/contract.md](docs/contract.md) and [THREAT-MODEL.md](THREAT-MODEL.md).
+
+## Minimal comments
+
+Fix unclear naming or structure first. Keep comments for tool directives or external constraints that code cannot express; avoid section banners and narration of what the code does.
+
+## Feature-aligned tests
+
+Add tests to the feature's existing test file rather than creating `test_pr*`, `test_wave*`, `*_polish.py`, or `*_fixes.py` buckets.
+
+## Keep large modules from growing (Boy Scout Rule)
+
+Keep `src/python_mcp_bootstrap/core.py` under ~1,500 lines and functions focused under ~150 lines. When changing a large module or function, extract the touched piece into a focused helper instead of rewriting untouched working code.
