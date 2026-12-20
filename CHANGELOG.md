@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.5.1 — 2026-12-20
+
+Patch release shipping CI security hardening, broadened repository hygiene checks, deterministic `SOURCE_DATE_EPOCH` double-builds with automated reproducibility verification, and updated contributor standards (#73). No runtime code or dependency changes (`dependencies = []`).
+
+### Added
+
+- **CI security scanning workflows (`zizmor.yml`, `osv-scanner.yml`):** Added
+  SHA-pinned `.github/workflows/zizmor.yml` and advisory
+  `.github/workflows/osv-scanner.yml` (SARIF upload, non-failing on lockfile
+  findings) (#73).
+- **Reproducible build helper and verification workflow:** Added
+  `scripts/reproducible_build.py` to build the wheel and sdist twice under
+  `SOURCE_DATE_EPOCH` and verify exact SHA-256 parity, and added read-only
+  `.github/workflows/reproduce.yml` (weekly and manual dispatch, with `gh api`
+  default-branch fallback for scheduled runs and sanitized invalid-tag errors)
+  to rebuild published releases and compare against `SHA256SUMS` (#73).
+
+### Changed
+
+- **Workflow hardening and Dependabot cooldowns:** Added 7-day cooldowns in
+  `.github/dependabot.yml`; resolved offline `zizmor` findings across workflows
+  (`persist-credentials: false`, `env:`-passed expressions, pinned
+  `cosign-release: "v3.1.5"`, and pinned `ubuntu-24.04` on `scorecard.yml` and
+  `prepare-release.yml`); wired `SOURCE_DATE_EPOCH` double-builds into
+  `prepare-release.yml`; and added tag-safe `concurrency` and `shellcheck` to
+  `ci.yml` (#73).
+- **Broadened repository hygiene gate:** Expanded `check_repo_hygiene()` in
+  `scripts/release_check.py` to check tracked files on every push and PR for
+  local notes, case-insensitive machine paths outside documented placeholders,
+  and secret material while skipping symlinks and binary files (#73).
+- **Standards and threat-model alignment:** Updated `CODING_STANDARDS.md`
+  (minimal comments, feature-aligned tests, and the Boy Scout Rule) and aligned
+  `THREAT-MODEL.md` (`S3`, `I9`, `I10`) (#73).
+- **No runtime or dependency changes:** Runtime modules (`core.py`,
+  `bootstrap.sh`, `bootstrap.ps1`, `vendor.py`, `cli.py`) are unchanged and
+  `pyproject.toml` keeps `dependencies = []`.
+
 ## 0.5.0 — 2026-12-17
 
 Two-stage bootstrap refactor splitting Python-free Stage 1 starter scripts (`bootstrap.sh`, `bootstrap.ps1`) from a Python 3.12+ Stage 2 `core.py`, adding offline `uv` manifest verification, and aligning starters, CI, and documentation.
