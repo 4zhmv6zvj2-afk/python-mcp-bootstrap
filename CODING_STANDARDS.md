@@ -31,7 +31,7 @@ Fix unclear naming or structure first. Keep comments for tool directives or exte
 
 ## Feature-aligned tests
 
-Add tests to the feature's existing test file rather than creating `test_pr*`, `test_wave*`, `*_polish.py`, or `*_fixes.py` buckets.
+Keep non-vendorable helpers and tests organized as one topic per small file with a matching test file (keeping `core.py` intentionally single-file for vendoring): extract shared checks first, and never create catch-all files. Add tests to the feature's existing test file rather than creating `test_pr*`, `test_wave*`, `*_polish.py`, or `*_fixes.py` buckets.
 
 ## Keep large modules from growing (Boy Scout Rule)
 
